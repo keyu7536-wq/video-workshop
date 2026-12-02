@@ -18,9 +18,14 @@ def main():
     if not python.is_file():venv.EnvBuilder(with_pip=True).create(env)
     signature=hashlib.sha256(b''.join((root/name).read_bytes() for name in ('requirements.txt','requirements-paper.txt'))).hexdigest()
     stamp=env/'.video-workshop-dependencies'
-    if not stamp.exists() or stamp.read_text()!=signature:
+    if not stamp.exists() or stamp.read_bytes()!=signature.encode('ascii'):
+        # An interrupted venv creation can leave Python present without pip.
+        # ensurepip uses Python's bundled wheels and does not require a download.
+        if subprocess.run([str(python),'-m','pip','--version'],cwd=root,
+                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode:
+            subprocess.run([str(python),'-m','ensurepip','--upgrade'],cwd=root,check=True)
         subprocess.run([str(python),'-m','pip','install','-r',str(root/'requirements-paper.txt')],cwd=root,check=True)
-        stamp.write_text(signature)
+        stamp.write_text(signature,encoding='ascii')
     return subprocess.call([str(python),str(root/'studio_server.py'),*sys.argv[1:]],cwd=root)
 
 if __name__=='__main__':

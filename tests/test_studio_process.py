@@ -4,12 +4,13 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
 import paper_video as pv
 import studio_engine as engine
-from studio_process import console_python,run_logged
+from studio_process import console_python,job_operation,run_logged
 from studio_server import Manager
 
 
@@ -155,6 +156,96 @@ class StudioProcessTests(unittest.TestCase):
                 self.assertIsNone(state['error']);self.assertNotIn('failed_action',state)
                 self.assertEqual(state['last_exit_code'],0)
                 self.assertFalse(manager.snapshot()['active'])
+
+
+class JobOperationTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'nt', 'Windows byte locks also protect bytes beyond EOF')
+    def test_first_open_race_uses_lock_contention_instead_of_writing_locked_bytes(self):
+        """Pause one fresh handle before a second handle acquires the real OS lock."""
+        import msvcrt
+        with tempfile.TemporaryDirectory() as folder:
+            for wait in (False, True):
+                with self.subTest(wait=wait):
+                    job = Path(folder) / str(wait)
+                    observed_empty = threading.Event(); continue_seek = threading.Event()
+                    entered = threading.Event(); errors = []
+                    original_open = Path.open
+
+                    class DelayedFirstSeek:
+                        def __init__(self, stream):
+                            self.stream = stream; self.first = True
+                        def __enter__(self): return self
+                        def __exit__(self, *args): return self.stream.__exit__(*args)
+                        def __getattr__(self, name): return getattr(self.stream, name)
+                        def seek(self, *args):
+                            result = self.stream.seek(*args)
+                            if self.first:
+                                self.first = False
+                                observed_empty.set()
+                                if not continue_seek.wait(5):
+                                    raise RuntimeError('Fixture lock owner did not arrive')
+                            return result
+
+                    def delayed_open(path, *args, **kwargs):
+                        stream = original_open(path, *args, **kwargs)
+                        if path.name == 'operation.lock' and threading.current_thread().name == 'fresh-lock-contender':
+                            return DelayedFirstSeek(stream)
+                        return stream
+
+                    def contender():
+                        try:
+                            with job_operation(job, wait=wait): entered.set()
+                        except Exception as exc:
+                            errors.append(exc)
+
+                    thread = threading.Thread(target=contender, name='fresh-lock-contender')
+                    with patch.object(Path, 'open', new=delayed_open):
+                        thread.start()
+                        try:
+                            self.assertTrue(observed_empty.wait(5))
+                            self.assertEqual((job / 'analysis/operation.lock').stat().st_size, 0)
+                            # A real OS owner may protect byte zero before data exists.
+                            # No fake locking errors: Windows itself rejects the old initializer's write.
+                            with (job / 'analysis/operation.lock').open('a+b') as owner:
+                                owner.seek(0)
+                                msvcrt.locking(owner.fileno(), msvcrt.LK_NBLCK, 1)
+                                try:
+                                    continue_seek.set()
+                                    thread.join(.2)
+                                    self.assertFalse(entered.is_set(), 'A second handle entered while the owner held the lock')
+                                finally:
+                                    owner.seek(0)
+                                    msvcrt.locking(owner.fileno(), msvcrt.LK_UNLCK, 1)
+                        finally:
+                            continue_seek.set(); thread.join(5)
+                    self.assertFalse(thread.is_alive())
+                    if wait:
+                        self.assertEqual(errors, [])
+                        self.assertTrue(entered.is_set())
+                    else:
+                        self.assertEqual(len(errors), 1)
+                        self.assertIsInstance(errors[0], ValueError)
+                        self.assertIn('另一个请求', str(errors[0]))
+
+    def test_empty_file_lock_is_reentrant_and_excludes_other_processes(self):
+        script = ('from pathlib import Path\nimport sys\nfrom studio_process import job_operation\n'
+            'try:\n'
+            ' with job_operation(Path(sys.argv[1])): print("acquired",flush=True)\n'
+            'except ValueError: print("blocked",flush=True)\n')
+        with tempfile.TemporaryDirectory() as folder:
+            job = Path(folder)
+            def attempt():
+                return subprocess.run([sys.executable, '-c', script, str(job)],
+                    cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True,
+                    encoding='utf-8', timeout=10, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            with job_operation(job):
+                with job_operation(job):
+                    result = attempt()
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), 'blocked')
+            result = attempt()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), 'acquired')
 
 
 if __name__=='__main__':unittest.main()

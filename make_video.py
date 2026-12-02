@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 import wave
 from studio_console import configure_console, console_print
 
@@ -215,6 +216,21 @@ def wrap_caption(phrase):
     return phrase[:split].rstrip() + "\n" + phrase[split:].lstrip()
 
 
+def _read_voice_files(mp3, meta, ffmpeg):
+    events = [json.loads(line) for line in meta.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if not events or any(not isinstance(event, dict) for event in events):
+        raise ValueError('配音缺少有效的词级时间戳。')
+    words = [event for event in events if event.get('type') == 'WordBoundary']
+    if not words or any(not isinstance(event.get('text'), str) or not event['text'].strip()
+            or any(type(event.get(key)) not in (int, float) or not math.isfinite(event[key])
+                   or event[key] < 0 for key in ('offset', 'duration')) for event in words):
+        raise ValueError('配音词级时间戳无效。')
+    pcm = run([ffmpeg, "-v", "error", "-i", str(mp3), "-f", "s16le", "-ac", "1", "-ar", str(RATE_HZ), "pipe:1"])
+    if not pcm or len(pcm) % 2:
+        raise ValueError('配音返回的音频为空或样本长度无效。')
+    return pcm, events
+
+
 async def make_voice(text, voice, rate, cache, ffmpeg):
     import edge_tts
     import edge_tts.communicate
@@ -224,26 +240,33 @@ async def make_voice(text, voice, rate, cache, ffmpeg):
     fingerprint = hashlib.sha256(json.dumps(["edge-tts-7.3.1", text, voice, rate],
                                            ensure_ascii=False).encode()).hexdigest()[:24]
     mp3, meta = cache / f"{fingerprint}.mp3", cache / f"{fingerprint}.jsonl"
-    hit = mp3.exists() and mp3.stat().st_size > 1000 and meta.exists() and meta.stat().st_size > 20
-    if not hit:
-        temp = mp3.with_suffix(".part.mp3")
-        tempmeta = meta.with_suffix(".part.jsonl")
+    if mp3.is_file() and meta.is_file():
+        try:
+            pcm, events = _read_voice_files(mp3, meta, ffmpeg)
+            return pcm, events, True
+        except (OSError, ValueError, RuntimeError):
+            # Interrupted writes or a corrupt cache are recoverable misses;
+            # never force every subsequent retry through the same bad entry.
+            pass
+    pending = uuid.uuid4().hex
+    temp = mp3.with_suffix(f".{pending}.part.mp3")
+    tempmeta = meta.with_suffix(f".{pending}.part.jsonl")
+    try:
         communicator = edge_tts.Communicate(text, voice, rate=rate, boundary="WordBoundary",
                                             connect_timeout=15, receive_timeout=45)
-        try:
-            await asyncio.wait_for(communicator.save(str(temp), str(tempmeta)), timeout=90)
-            if temp.stat().st_size < 1000:
-                raise RuntimeError("返回的音频过短或为空。")
-            temp.replace(mp3)
-            tempmeta.replace(meta)
-        except Exception as exc:
-            for path in (temp, tempmeta):
-                path.unlink(missing_ok=True)
-            detail = str(exc).split("?")[0][:220]
-            raise RuntimeError(f"在线中文配音失败（{type(exc).__name__}）：{detail}\n已有缓存会保留；检查网络后重跑即可。程序没有关闭 TLS 验证。") from exc
-    events = [json.loads(line) for line in meta.read_text(encoding="utf-8").splitlines() if line.strip()]
-    pcm = run([ffmpeg, "-v", "error", "-i", str(mp3), "-f", "s16le", "-ac", "1", "-ar", str(RATE_HZ), "pipe:1"])
-    return pcm, events, hit
+        await asyncio.wait_for(communicator.save(str(temp), str(tempmeta)), timeout=90)
+        # Validate both outputs before replacing either cache member. File size
+        # alone does not establish valid audio or usable boundary metadata.
+        pcm, events = _read_voice_files(temp, tempmeta, ffmpeg)
+        temp.replace(mp3)
+        tempmeta.replace(meta)
+        return pcm, events, False
+    except Exception as exc:
+        detail = str(exc).split("?")[0][:220]
+        raise RuntimeError(f"在线中文配音失败（{type(exc).__name__}）：{detail}\n已有缓存会保留；检查网络后重跑即可。程序没有关闭 TLS 验证。") from exc
+    finally:
+        for path in (temp, tempmeta):
+            path.unlink(missing_ok=True)
 
 
 def choose_shots(block, duration, words, fps):

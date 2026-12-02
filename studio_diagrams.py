@@ -234,7 +234,10 @@ class _Frames:
         tw=draw.textlength(edge['label'],font=font)
         half=tw/2+self.unit*.009;label_height=self.unit*.036
         cx=max(self.width*.025+half,min(middle[0],self.width*.975-half))
-        candidates=[middle[1]-self.unit*.048]
+        # Try both sides of the actual path before moving around node boxes.
+        # A return lane just below a node may have no room above it: jumping
+        # straight to the node's top makes the relation read like its heading.
+        candidates=[middle[1]-self.unit*.048,middle[1]+self.unit*.012]
         relevant=[box for box in self.boxes.values() if box[0]<cx+half and box[2]>cx-half]
         if relevant:
             candidates.extend([min(box[1] for box in relevant)-label_height-self.unit*.012,
@@ -273,7 +276,7 @@ class _Frames:
                 (tip[0]-length*math.cos(angle+.45),tip[1]-length*math.sin(angle+.45))],fill=color)
             if edge['label']:
                 font=self.font(self.unit*.026)
-                # Labels sit above their path and use a solid backing for contrast.
+                # Labels stay beside their path with a solid backing for contrast.
                 box,position=self.edge_labels[edge['id']]
                 draw.rounded_rectangle(box,radius=5,fill=BACKGROUND)
                 draw.text(position,edge['label'],fill=color,font=font,anchor='mt')

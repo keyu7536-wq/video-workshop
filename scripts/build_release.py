@@ -73,6 +73,8 @@ REQUIRED = (
     'tests/test_media_citations.py',
     'tests/test_selective_repository.py', 'tests/test_selective_repository_integration.py', 'tests/test_supplement_discovery.py',
     'tests/test_visual_quality_coverage.py', 'tests/test_visual_quality_ui.py', 'tests/test_media_coverage_ui.py',
+    'tests/test_backend_robustness.py', 'tests/test_frontend_robustness.py',
+    'tests/test_startup_robustness.py', 'tests/test_intake_robustness.py', 'tests/test_render_robustness.py',
 )
 OPTIONAL = (
     'pyproject.toml', 'NOTICE', 'NOTICE.md',

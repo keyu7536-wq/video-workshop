@@ -83,10 +83,11 @@ def editorial_settings(request,data,previous_plan):
         if brief!=request.get('brief',''):
             result['brief']=brief
             result['_brief_revision']=hashlib.sha256(brief.encode('utf-8')).hexdigest()
-    if request.get('script','').strip():
-        old=[b['narration'] for b in previous_plan.get('blocks',[])]
-        new=[b['narration'] for b in data['plan']['blocks']]
-        if old!=new:result['script']='\n\n'.join(new)
+    old=[b['narration'] for b in previous_plan.get('blocks',[])]
+    new=[b['narration'] for b in data['plan']['blocks']]
+    # A deliberate narration edit becomes the user's protected script even
+    # when the first draft was generated from an article rather than supplied.
+    if old!=new:result['script']='\n\n'.join(new)
     return result
 
 
@@ -109,6 +110,8 @@ def recover_interrupted_job(job):
     """Recover a proven dead run; never infer failure from an idle new server."""
     from studio_process import job_operation,process_alive
     state=pv.load_json(job/'job.json')
+    if not isinstance(state,dict) or not isinstance(state.get('status'),str):
+        raise ValueError('任务状态文件无效，无法读取此任务；原有素材和输出已保留。')
     if state.get('status')!='processing':return state
     try:
         with job_operation(job):
@@ -246,6 +249,24 @@ def legacy_plan_checkpoint(state,plan,review,request,sources):
     except (ValueError,TypeError,KeyError,AttributeError):return False
 
 
+def job_summary(job):
+    """History needs metadata, not media hashes or editing/review snapshots."""
+    state=recover_interrupted_job(job)
+    if not isinstance(state,dict) or not isinstance(state.get('status'),str):
+        raise ValueError('任务状态文件无效。')
+    title=job.name
+    for filename in ('analysis/studio_plan.json','analysis/plan.json'):
+        path=job/filename
+        if path.is_file():
+            try:
+                plan=pv.load_json(path)
+                if isinstance(plan,dict) and isinstance(plan.get('title'),str):title=plan['title']
+            except (OSError,ValueError):pass
+            break
+    return {'id':job.name,'status':state['status'],'stage':state.get('stage'),
+            'title':title,'engine':state.get('engine','legacy')}
+
+
 def snapshot(job):
     state=recover_interrupted_job(job); plan_path=job/'analysis/studio_plan.json'
     result={'id':job.name,'status':state['status'],'stage':state.get('stage'),'error':state.get('error'),'engine':state.get('engine','legacy')}
@@ -381,9 +402,12 @@ class Handler(BaseHTTPRequestHandler):
                 for job in sorted((ROOT/'jobs').glob('*'),reverse=True):
                     if (job/'job.json').is_file():
                         try:
-                            item=snapshot(job); items.append({'id':item['id'],'status':item['status'],'stage':item['stage'],'title':item.get('plan',item.get('legacy_plan',{})).get('title',job.name),'engine':item['engine']})
-                        except (ValueError,OSError,KeyError): pass
-                return self.json({'jobs':items[:40]})
+                            items.append(job_summary(job))
+                        except (ValueError,OSError,KeyError,TypeError,AttributeError):
+                            items.append({'id':job.name,'status':'failed','stage':None,
+                                'title':job.name+'（任务记录无法读取）','engine':'unknown'})
+                        if len(items)>=40:break
+                return self.json({'jobs':items})
             if path=='/api/job': return self.json(snapshot(job_path(query.get('id',[''])[0])))
             if path=='/api/visual-preview':
                 from studio_visual_preview import visual_preview
@@ -529,8 +553,11 @@ class Handler(BaseHTTPRequestHandler):
                     for shot in block['shots']:validate_media_selection(shot,media_index,sources,job)
                 previous=pv.load_json(job/'analysis/studio_plan.json')
                 request=editorial_settings(request,data,previous)
-                pv.save_json(job/'analysis/studio_plan.json',data['plan'])
+                # Persist the human narration guard first. If a later write is
+                # interrupted, the old plan fails that guard instead of making
+                # an unprotected edit appear saved on the next retry.
                 pv.save_json(job/'request.json',request)
+                pv.save_json(job/'analysis/studio_plan.json',data['plan'])
                 state=pv.load_json(job/'job.json'); state.update(status='prepared',stage=None,error=None)
                 state.pop('failed_action',None);pv.save_json(job/'job.json',state)
                 return self.json({'saved':True,'script':request.get('script',''),'brief_revision':request.get('_brief_revision'),
@@ -595,13 +622,19 @@ class Handler(BaseHTTPRequestHandler):
         if suffix not in ALLOWED: raise ValueError('支持PDF、TXT、MD、图片及视频文件。')
         if not 0<length<=2*1024**3: raise ValueError('附件不能为空，单个文件最多2GB。')
         INBOX.mkdir(parents=True,exist_ok=True); identifier=uuid.uuid4().hex+suffix; target=INBOX/identifier
+        metadata=target.with_suffix(target.suffix+'.json')
         remaining=length
-        with target.open('wb') as stream:
-            while remaining:
-                chunk=self.rfile.read(min(1024**2,remaining))
-                if not chunk: raise ValueError('文件传输中断。')
-                stream.write(chunk); remaining-=len(chunk)
-        pv.save_json(target.with_suffix(target.suffix+'.json'),{'name':Path(name).name,'size':length})
+        try:
+            with target.open('wb') as stream:
+                while remaining:
+                    chunk=self.rfile.read(min(1024**2,remaining))
+                    if not chunk: raise ValueError('文件传输中断。')
+                    stream.write(chunk); remaining-=len(chunk)
+            pv.save_json(metadata,{'name':Path(name).name,'size':length})
+        except Exception:
+            target.unlink(missing_ok=True)
+            metadata.unlink(missing_ok=True)
+            raise
         self.json({'id':identifier,'name':Path(name).name,'size':length})
     def file(self,path,head=False):
         if not path.is_file(): raise ValueError('文件不存在或尚未生成。')
@@ -644,6 +677,7 @@ def open_workbench(url):
 
 def compatible_server(existing):
     """A matching protocol alone does not mean backend fixes are loaded."""
+    if not isinstance(existing,dict):return False
     if existing.get('app')!=APP_ID:return False
     if existing.get('version')!=PROTOCOL_VERSION or existing.get('release')!=VERSION:
         raise RuntimeError(f'端口上的工作台版本为 {existing.get("release") or "未知旧版"}，当前程序为 {VERSION}。'

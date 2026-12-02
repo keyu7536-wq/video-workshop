@@ -188,8 +188,17 @@ def render_shot(index, shot, root, work, ffmpeg, fps, width, height, config=None
         bx=max(x,bx);by=max(y,by)
         if right>bx and bottom>by:vf+=f',drawbox=x={bx:.1f}:y={by:.1f}:w={right-bx:.1f}:h={bottom-by:.1f}:color=0x54d6bd:t={max(3,width//250)}'
     args += ['-vf', vf, '-frames:v', str(frames), '-an', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '19',
+             '-progress', 'pipe:1', '-nostats',
              '-threads', '2', '-pix_fmt', 'yuv420p', str(target)]
-    run(args)
+    progress = run(args).decode('utf-8', 'replace')
+    encoded = re.findall(r'^frame=\s*(\d+)\s*$', progress, re.MULTILINE)
+    if not encoded or int(encoded[-1]) != frames:
+        actual = int(encoded[-1]) if encoded else 0
+        # FFmpeg can exit successfully at EOF before -frames:v is reached.
+        # Keep the partial shot for diagnosis, but never concatenate it using
+        # the requested duration: that would shift every later shot and cue.
+        raise RuntimeError(f'镜头 {index + 1} 实际编码 {actual} 帧，计划需要 {frames} 帧；'
+                           f'原片或取段不足，请核对素材和取段范围。诊断片段：{target}')
     log(f'  镜头 {index + 1:02} 已完成（{seconds:.2f} 秒）')
     return target
 

@@ -97,8 +97,20 @@ class ModelAPITests(unittest.TestCase):
                 self.assertNotIn(self.config.key, path.read_text(encoding='utf-8'))
 
     def test_connection_checks_images(self):
-        message = model_api.test_connection({'api_base': self.config.base_url, 'model': self.config.model}, self.config.key)
+        type(self).response['choices'][0]['message']['content'] = '{"left_color":"red","right_color":"blue"}'
+        with patch('random.sample', return_value=[('red', (240, 20, 20)), ('blue', (20, 20, 240))]):
+            message = model_api.test_connection({'api_base': self.config.base_url, 'model': self.config.model}, self.config.key)
         self.assertIn('测试通过', message)
+
+    def test_blindly_echoing_old_connection_answer_cannot_pass_vision_probe(self):
+        with self.assertRaisesRegex(RuntimeError, '图片理解测试未通过'):
+            model_api.test_connection({'api_base': self.config.base_url, 'model': self.config.model}, self.config.key)
+
+    def test_malformed_choice_or_message_has_a_readable_error(self):
+        for choice in (None, [], 'unexpected', {'message': None}, {'message': []}):
+            type(self).response = {'choices': [choice]}
+            with self.subTest(choice=choice), self.assertRaisesRegex(RuntimeError, 'JSON 对象'):
+                model_api.request_json(self.config, 'JSON', [], {})
 
     def test_disallows_remote_plain_http(self):
         with self.assertRaisesRegex(ValueError, 'HTTPS'):

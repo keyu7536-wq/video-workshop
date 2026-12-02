@@ -32,8 +32,9 @@ def job_operation(job, *, wait=False):
     lock_path = job / 'analysis/operation.lock'
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open('a+b') as stream:
-        if stream.seek(0, os.SEEK_END) == 0:
-            stream.write(b'\0'); stream.flush()
+        # Windows byte-range locks can cover byte zero beyond EOF. Do not
+        # initialize it: a concurrent owner may lock it before a write flushes.
+        # POSIX flock also needs no file contents.
         stream.seek(0)
         while True:
             try:

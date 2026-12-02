@@ -26,7 +26,7 @@ class DisplayTests(unittest.TestCase):
             with self.assertRaises(ValueError):validate_display({key:value})
 
     def test_cover_and_protected_figures(self):
-        with tempfile.TemporaryDirectory() as folder,patch('make_video.run') as run:
+        with tempfile.TemporaryDirectory() as folder,patch('make_video.run',return_value=b'frame=30\nprogress=end\n') as run:
             root=Path(folder);shot={'file':'clip.mp4','kind':'video','duration':1,'render_duration':1}
             render_shot(0,shot,root,root,'ffmpeg',30,1600,1000,{'layout_style':'immersive','media_fit':'cover'})
             command=run.call_args.args[0];vf=command[command.index('-vf')+1]

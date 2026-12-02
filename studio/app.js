@@ -1,7 +1,8 @@
 'use strict';
 const $ = id => document.getElementById(id);
 const escapeHTML = text => String(text ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
-const state = {uploads:[], reuseFiles:[], mode:'auto', job:null, active:false, dirty:false, shot:null, crop:null, polling:false};
+const state = {uploads:[], reuseFiles:[], mode:'auto', job:null, active:false, dirty:false, shot:null, crop:null, polling:false, saving:false, creating:false, rendering:false};
+let jobLoadToken=0,uploadContext=0;
 let rememberedTargetSeconds=90;
 function durationSettings(){return {duration_mode:$('seconds').value==='auto'?'adaptive':'target',seconds:$('seconds').value==='auto'?rememberedTargetSeconds:Number($('seconds').value)};}
 function durationSettingsChanged(){
@@ -17,7 +18,8 @@ function currentPlanBlocked(job=state.job){return Boolean(job?.plan&&job.status!
 function repairBudgetExhausted(){const budget=state.job?.repair_budget;return Boolean(budget&&!budget.stale&&budget.remaining===0&&!budget.pending_review);}
 function jobStatusLabel(job){return job.status==='review_needed'&&job.stage==='plan_review'?'分镜待修改':({completed:'已生成',review_needed:'待复核草稿',prepared:'分镜已准备',failed:'需要处理',processing:'制作中',created:'新任务',cancelled:'已停止'})[job.status]||job.status;}
 let config = {backend:'codex', api_base:'https://api.openai.com/v1', model:'gpt-4.1', rate:'+50%', adaptive_base_rate:'+40%', key:''};
-try { const saved=JSON.parse(localStorage.getItem('video-workshop-settings') || '{}'); for (const key of ['backend','api_base','model','rate','adaptive_base_rate']) if(saved[key]) config[key]=saved[key]; } catch (_) {}
+function storedSettings(){try{const saved=JSON.parse(localStorage.getItem('video-workshop-settings')||'{}');return saved&&typeof saved==='object'&&!Array.isArray(saved)?saved:{};}catch(_){return {};}}
+{ const saved=storedSettings(); for (const key of ['backend','api_base','model','rate','adaptive_base_rate']) if(saved[key]) config[key]=saved[key]; }
 
 async function api(path, options={}) {
   const response=await fetch(path,{...options,headers:{...(options.body?{'Content-Type':'application/json'}:{}),...options.headers}});
@@ -49,7 +51,7 @@ function syncSpeechControls(){
 }
 function persistSettings(){const {key,...publicSettings}=config;localStorage.setItem('video-workshop-settings',JSON.stringify({...publicSettings,workflow_version:1}));}
 function restoreSpeechSettings(request={}){
-  let saved={};try{saved=JSON.parse(localStorage.getItem('video-workshop-settings')||'{}')||{};}catch(_){}
+  const saved=storedSettings();
   $('voice').value=request.voice??appDefaults.default_voice;
   config.rate=request.rate??saved.rate??appDefaults.default_rate;
   config.adaptive_base_rate=request.adaptive_base_rate??saved.adaptive_base_rate??'+40%';
@@ -68,18 +70,24 @@ $('seconds').onchange=()=>{if($('seconds').value!=='auto')rememberedTargetSecond
 $('testApi').onclick=async()=>{const button=$('testApi');button.disabled=true;$('apiTestMessage').textContent='正在测试图片输入与 JSON 输出…';try{const result=await api('/api/test-api',{method:'POST',body:JSON.stringify(settingsFromForm())});$('apiTestMessage').textContent=result.message;}catch(error){$('apiTestMessage').textContent=error.message;}finally{button.disabled=false;}};
 backendLabel();
 
+function releaseUpload(record){if(record?.previewURL){URL.revokeObjectURL(record.previewURL);record.previewURL=null;}}
+function clearUploads(){++uploadContext;state.uploads.forEach(releaseUpload);state.uploads=[];}
 function renderUploads() {
   refreshPreviewSources();
   const retained=state.reuseFiles.map(index=>{const file=state.job.request.files[index];return `<div class="file-chip"><span>${escapeHTML(file.name)}</span><small>复用原附件</small><button type="button" data-unreuse="${index}" aria-label="不复用${escapeHTML(file.name)}">×</button></div>`;}).join('');
   $('attachments').innerHTML=retained+state.uploads.map((file,index)=>`<div class="file-chip"><span>${escapeHTML(file.name)}</span><small>${file.loading?'上传中…':(file.size/1024/1024).toFixed(1)+' MB'}</small><button type="button" data-remove="${index}" aria-label="移除${escapeHTML(file.name)}">×</button></div>`).join('');
-  $('attachments').querySelectorAll('[data-remove]').forEach(button=>button.onclick=()=>{state.uploads.splice(Number(button.dataset.remove),1);renderUploads();});
+  $('attachments').querySelectorAll('[data-remove]').forEach(button=>button.onclick=()=>{state.uploads.splice(Number(button.dataset.remove),1).forEach(releaseUpload);renderUploads();});
   $('attachments').querySelectorAll('[data-unreuse]').forEach(button=>button.onclick=()=>{state.reuseFiles=state.reuseFiles.filter(index=>index!==Number(button.dataset.unreuse));renderUploads();});
 }
 async function addFiles(files) {
-  for (const file of files) {
+  const context=uploadContext;
+  // FileList is live: clearing the chooser after this first await empties it.
+  for (const file of Array.from(files)) {
+    if(context!==uploadContext)return;
     const record={name:file.name,size:file.size,loading:true,previewURL:/^(image|video)\//.test(file.type)?URL.createObjectURL(file):null,previewType:file.type};state.uploads.push(record);renderUploads();
     try { const response=await fetch('/api/upload',{method:'POST',headers:{'X-Filename':encodeURIComponent(file.name),'Content-Type':'application/octet-stream'},body:file});const data=await response.json();if(!response.ok)throw Error(data.error);Object.assign(record,data,{loading:false}); }
-    catch(error){state.uploads=state.uploads.filter(item=>item!==record);toast(error.message);}
+    catch(error){releaseUpload(record);if(context!==uploadContext)return;state.uploads=state.uploads.filter(item=>item!==record);toast(error.message);}
+    if(context!==uploadContext)return;
     renderUploads();
   }
 }
@@ -97,11 +105,11 @@ function renderJobs(){
 async function refreshJobs() { try { const result=await api('/api/jobs');listedJobs=result.jobs;renderJobs(); } catch(error){toast(error.message);} }
 $('jobSearch')?.addEventListener('input',renderJobs);
 $('refreshJobs').onclick=refreshJobs;
-$('newProject').onclick=()=>{if(state.active)return toast('请等待当前制作完成，或先停止任务。');state.job=null;state.dirty=false;restoreInputs();$('contentType').value='auto';$('storyFramework').value='auto';updateStoryHint();$('voice').value=appDefaults.default_voice;const saved=JSON.parse(localStorage.getItem('video-workshop-settings')||'{}');config.rate=saved.rate||appDefaults.default_rate;config.adaptive_base_rate=saved.adaptive_base_rate||'+40%';settingsToForm();displayToForm({layout_style:'immersive',show_sources:false,show_disclosure:false,minimal_text:true});renderUploads();$('projectName').textContent='新的视频';$('taskStatus').hidden=true;$('researchPanel').innerHTML='';$('reviewBanner').innerHTML='';$('storyboard').innerHTML='';$('finalReviewPanel').innerHTML='';$('downloadLinks').innerHTML='';$('videoPlayer').pause();$('videoPlayer').removeAttribute('src');$('videoPlayer').hidden=true;$('videoEmpty').hidden=false;setPlaybackAudioJob(null);renderMeasuredSegments(false);updateControls();tab('create');refreshJobs();};
+$('newProject').onclick=()=>{if(state.active)return toast('请等待当前制作完成，或先停止任务。');++jobLoadToken;state.job=null;state.dirty=false;restoreInputs();$('contentType').value='auto';$('storyFramework').value='auto';updateStoryHint();$('voice').value=appDefaults.default_voice;const saved=storedSettings();config.rate=saved.rate||appDefaults.default_rate;config.adaptive_base_rate=saved.adaptive_base_rate||'+40%';settingsToForm();displayToForm({layout_style:'immersive',show_sources:false,show_disclosure:false,minimal_text:true});renderUploads();$('projectName').textContent='新的视频';$('taskStatus').hidden=true;$('researchPanel').innerHTML='';$('reviewBanner').innerHTML='';$('storyboard').innerHTML='';$('finalReviewPanel').innerHTML='';$('downloadLinks').innerHTML='';$('videoPlayer').pause();$('videoPlayer').removeAttribute('src');$('videoPlayer').hidden=true;$('videoEmpty').hidden=false;setPlaybackAudioJob(null);renderMeasuredSegments(false);updateControls();tab('create');refreshJobs();};
 
-function updateControls() { const editable=Boolean(state.job?.plan),blocked=currentPlanBlocked(),recovery=blocked?null:state.job?.recovery;$('retryJob').hidden=!recovery;$('retryJob').disabled=state.active;$('retryJob').textContent=recovery?.label||'继续制作';$('retryReview').hidden=recovery?.action!=='review';$('retryReview').disabled=state.active;$('regenerateDisplay').hidden=!editable;$('regenerateDisplay').disabled=state.active||blocked;$('createButton').disabled=state.active;$('quickCreate').disabled=state.active;$('savePlan').disabled=!editable||state.active;$('renderButton').disabled=!editable||state.active||blocked;$('renderButton').title=blocked?'请先修改下方指出的问题，或选择自动修正并生成。':'';$('replan').disabled=!editable||state.active;$('editInputs').hidden=!state.job;$('editInputs').disabled=state.active;$('exportButton').disabled=blocked||state.dirty||state.active||!(state.job?.can_export??['completed','review_needed'].includes(state.job?.status));if($('repairPlanButton'))$('repairPlanButton').disabled=state.active||repairBudgetExhausted(); }
+function updateControls() { const editable=Boolean(state.job?.plan),blocked=currentPlanBlocked(),recovery=blocked?null:state.job?.recovery;$('retryJob').hidden=!recovery;$('retryJob').disabled=state.active;$('retryJob').textContent=recovery?.label||'继续制作';$('retryReview').hidden=recovery?.action!=='review';$('retryReview').disabled=state.active;$('regenerateDisplay').hidden=!editable;$('regenerateDisplay').disabled=state.active||blocked;$('createButton').disabled=state.active||state.creating;$('quickCreate').disabled=state.active||state.creating;$('savePlan').disabled=!editable||state.active||state.saving||state.rendering;$('renderButton').disabled=!editable||state.active||state.saving||state.rendering||blocked;$('renderButton').title=blocked?'请先修改下方指出的问题，或选择自动修正并生成。':'';$('replan').disabled=!editable||state.active;$('editInputs').hidden=!state.job;$('editInputs').disabled=state.active;$('exportButton').disabled=blocked||state.dirty||state.active||!(state.job?.can_export??['completed','review_needed'].includes(state.job?.status));if($('repairPlanButton'))$('repairPlanButton').disabled=state.active||repairBudgetExhausted(); }
 $('quickCreate').onclick=()=>$('createButton').click();
-$('createButton').onclick=async()=>{
+async function createVideo(){
   if(state.uploads.some(file=>file.loading))return toast('请等待附件上传完成。');
   try{validateDisplayForm();await requireDisplayServer();}catch(error){return toast(error.message);}
   const body={...config,content_type:$('contentType').value,story_framework:$('storyFramework').value,brief:$('brief').value.trim(),article:$('article').value.trim(),script:state.mode==='script'?$('script').value.trim():'',
@@ -110,11 +118,13 @@ $('createButton').onclick=async()=>{
   if(!body.uploads.length&&!body.reuse_files.length&&!body.links.length&&!body.article&&!body.script)return toast('请先粘贴文案、文章或添加资料。');
   if(state.mode==='script'&&!body.script)return toast('请填写你希望保留的文案。');
   try{state.active=true;updateControls();const result=await api('/api/create',{method:'POST',body:JSON.stringify(body)});state.job={id:result.job_id};state.reuseFiles=[];renderUploads();$('taskStatus').hidden=false;toast('任务已开始，AI 正在读取资料。');await poll();}catch(error){state.active=false;updateControls();toast(error.message);}
-};
+}
+$('createButton').onclick=async()=>{if(state.creating||state.active)return;state.creating=true;updateControls();try{await createVideo();}finally{state.creating=false;updateControls();}};
 
 async function loadJob(id) {
   if(state.dirty&&!confirm('当前文稿有未保存修改，是否放弃并打开另一个任务？'))return;
-  try{state.job=await api('/api/job?id='+encodeURIComponent(id));state.dirty=false;restoreInputs(state.job.request||{});$('contentType').value=state.job.request?.content_type||'auto';$('storyFramework').value=state.job.request?.story_framework||'auto';updateStoryHint();displayToForm(state.job.request||{});restoreSpeechSettings(state.job.request);const savedModel=state.job.request||{};if(savedModel.api_base&&savedModel.api_base!==config.api_base)config.key='';for(const key of ['backend','api_base','model'])if(savedModel[key])config[key]=savedModel[key];settingsToForm();backendLabel();refreshPreviewSources();$('projectName').textContent=state.job.plan?.title||state.job.legacy_plan?.title||'视频任务';renderEditor();renderOutput();updateControls();refreshJobs();tab(state.job.stage==='plan_review'||currentPlanBlocked()?'editor':['completed','review_needed'].includes(state.job.status)?'output':'editor');}catch(error){toast(error.message);}
+  const token=++jobLoadToken;
+  try{const job=await api('/api/job?id='+encodeURIComponent(id));if(token!==jobLoadToken)return;state.job=job;state.dirty=false;restoreInputs(state.job.request||{});$('contentType').value=state.job.request?.content_type||'auto';$('storyFramework').value=state.job.request?.story_framework||'auto';updateStoryHint();displayToForm(state.job.request||{});restoreSpeechSettings(state.job.request);const savedModel=state.job.request||{};if(savedModel.api_base&&savedModel.api_base!==config.api_base)config.key='';for(const key of ['backend','api_base','model'])if(savedModel[key])config[key]=savedModel[key];settingsToForm();backendLabel();refreshPreviewSources();$('projectName').textContent=state.job.plan?.title||state.job.legacy_plan?.title||'视频任务';renderEditor();renderOutput();updateControls();refreshJobs();tab(state.job.stage==='plan_review'||currentPlanBlocked()?'editor':['completed','review_needed'].includes(state.job.status)?'output':'editor');}catch(error){toast(error.message);}
 }
 function sourceURL(sourceId) { return `/api/source?job=${encodeURIComponent(state.job.id)}&id=${encodeURIComponent(sourceId)}`; }
 function reviewIssueHTML(issue){
@@ -177,16 +187,38 @@ function renderEditor() {
 }
 async function savePlan() {
   if(!state.job?.plan)throw Error('请先生成文稿与分镜。');
-  await requireDisplayServer();const duration=durationSettings(),durationChanged=durationSettingsChanged();
-  const saved=await api('/api/plan',{method:'POST',body:JSON.stringify({job_id:state.job.id,plan:state.job.plan,brief:$('editorBrief').value,content_type:$('contentType').value,story_framework:$('storyFramework').value,...duration})});
+  if(state.saving)throw Error('正在保存修改，请稍候。');
+  const job=state.job,duration=durationSettings(),durationChanged=durationSettingsChanged(),wasDirty=state.dirty;
+  const payload=()=>JSON.stringify({job_id:job.id,plan:job.plan,brief:$('editorBrief').value,content_type:$('contentType').value,story_framework:$('storyFramework').value,...durationSettings()});
+  const body=payload();state.saving=true;updateControls();
+  try{
+  await requireDisplayServer();
+  const saved=await api('/api/plan',{method:'POST',body});
+  // This response belongs to the submitted job and version, even if the user
+  // navigated away or continued typing while the request was in flight.
+  if(state.job!==job)return false;
+  const changedWhileSaving=body!==payload();
   state.job.request={...(state.job.request||{}),brief:$('editorBrief').value,script:saved.script??state.job.request?.script??'',_brief_revision:saved.brief_revision,_duration_revision:saved.duration_revision,content_type:$('contentType').value,story_framework:$('storyFramework').value,...duration};
   $('brief').value=$('editorBrief').value;state.job.status='prepared';state.job.error=null;state.job.recovery=null;state.job.can_export=false;
-  if(state.dirty||durationChanged){state.job.stage=null;if(state.job.review)state.job.review.stale=true;}
+  if(wasDirty||changedWhileSaving||durationChanged){state.job.stage=null;if(state.job.review)state.job.review.stale=true;}
   if(state.job.final_review)state.job.final_review.stale=true;
-  state.dirty=false;renderEditor();renderOutput();updateControls();
+  state.dirty=changedWhileSaving;if(changedWhileSaving)renderPlanReview();else renderEditor();renderOutput();updateControls();
+  return !changedWhileSaving;
+  }finally{state.saving=false;updateControls();}
 }
-$('savePlan').onclick=async()=>{try{await savePlan();toast('文稿与镜头修改已保存。');}catch(error){toast(error.message);}};
-$('renderButton').onclick=async()=>{try{validateDisplayForm();await requireDisplayServer();await savePlan();await api('/api/render',{method:'POST',body:JSON.stringify({job_id:state.job.id,...modelSettings(),content_type:$('contentType').value,story_framework:$('storyFramework').value,...durationSettings(),display:displaySettings(),final_review:$('finalReview').checked,auto_repair:$('autoRepair').checked,speech:speechSettings()})});state.active=true;state.job.status='processing';renderOutput();updateControls();$('taskStatus').hidden=false;tab('output');poll();}catch(error){toast(error.message);}};
+$('savePlan').onclick=async()=>{try{const job=state.job,complete=await savePlan();if(state.job===job)toast(complete?'文稿与镜头修改已保存。':'已保存提交时的版本；刚才继续编辑的内容仍待保存。');}catch(error){toast(error.message);}};
+$('renderButton').onclick=async()=>{
+  if(state.rendering||state.active)return;
+  const job=state.job;state.rendering=true;updateControls();
+  try{
+    validateDisplayForm();
+    if(!await savePlan())return toast('当前任务或文稿已变化，请确认修改后再次生成。');
+    await api('/api/render',{method:'POST',body:JSON.stringify({job_id:job.id,...modelSettings(),content_type:$('contentType').value,story_framework:$('storyFramework').value,...durationSettings(),display:displaySettings(),final_review:$('finalReview').checked,auto_repair:$('autoRepair').checked,speech:speechSettings()})});
+    state.active=true;
+    if(state.job===job){job.status='processing';renderOutput();tab('output');}
+    updateControls();$('taskStatus').hidden=false;poll();
+  }catch(error){toast(error.message);}finally{state.rendering=false;updateControls();}
+};
 $('replan').textContent='按文稿新建分镜';
 $('reviewBanner').insertAdjacentHTML('beforebegin','<details id="editorBriefWrap" class="panel" hidden><summary>修改创作要求</summary><label for="editorBrief">受众、重点和画面要求</label><textarea id="editorBrief" rows="4" maxlength="20000"></textarea><p class="small muted">保存后按新要求重新复核；已生成的视频保留，重新生成后才能对应本次修改。</p></details>');
 $('editorBrief').oninput=()=>{if(state.job){state.job.request={...(state.job.request||{}),brief:$('editorBrief').value};state.dirty=true;renderPlanReview();updateControls();renderMeasuredSegments(false);}};
@@ -206,7 +238,7 @@ $('replan').onclick=async()=>{
       content_type:$('contentType').value,story_framework:$('storyFramework').value,...durationSettings(),...speechSettings(),...displaySettings()};
     state.active=true;updateControls();await requireDisplayServer();
     const result=await api('/api/create',{method:'POST',body:JSON.stringify(body)});
-    state.job={id:result.job_id};state.dirty=false;state.uploads=[];state.reuseFiles=[];
+    state.job={id:result.job_id};state.dirty=false;clearUploads();state.reuseFiles=[];
     renderUploads();renderEditor();renderOutput();updateControls();
     $('projectName').textContent='改稿新任务';$('taskStatus').hidden=false;tab('editor');
     toast('已按当前文稿新建分镜任务，文稿逐字保留；原任务和成片不变。');
@@ -313,6 +345,7 @@ function renderFinalReview(){
 }
 $('exportButton').onclick=async()=>{try{const selected=$('exportFormat').value;const formats=[...new Set([...(state.job.request?.export_formats||['mp4']),selected])];await api('/api/export',{method:'POST',body:JSON.stringify({job_id:state.job.id,export_formats:formats})});state.active=true;updateControls();$('taskStatus').hidden=false;toast('正在导出，完成后下载链接会自动更新。');poll();}catch(error){toast(error.message);}};
 function restoreInputs(request={}){
+  clearUploads();
   for(const id of ['brief','article','script'])$(id).value=request[id]||'';
   $('links').value=(request.links||[]).join('\n');
   rememberedTargetSeconds=request.seconds!==undefined?Number(request.seconds):(state.job?100:90);
@@ -322,7 +355,7 @@ function restoreInputs(request={}){
   document.querySelectorAll('[data-mode]').forEach(button=>button.classList.toggle('selected',button.dataset.mode===state.mode));
   $('autoText').hidden=state.mode!=='auto';$('scriptText').hidden=state.mode!=='script';
   for(const [id,key,fallback] of [['autoRender','auto_render',false],['autoRepair','auto_repair',false],['deepRead','deep_read',true],['webResearch','web_research',true],['finalReview','final_review',true]])$(id).checked=request[key]??fallback;
-  state.uploads=[];state.reuseFiles=(request.files||[]).map((_,index)=>index);renderUploads();
+  state.reuseFiles=(request.files||[]).map((_,index)=>index);renderUploads();
   $('newTaskHint').hidden=!state.job;
   $('createButton').textContent=state.job?'用修改后的资料新建任务 ↗':'生成文稿与分镜 ↗';
   $('quickCreate').textContent=state.job?'用这些资料新建任务 ↗':'生成文稿与分镜 ↗';
@@ -338,7 +371,7 @@ async function initialize(){
     const provided=await api('/api/app-config');appDefaults={...appDefaults,...provided};
     const name=String(appDefaults.name||'视频工坊');document.title=name+' · 视频创作工作台';$('appName').textContent=name;$('appBrand').setAttribute('aria-label',name+' 首页');
     if([...$('voice').options].some(option=>option.value===appDefaults.default_voice))$('voice').value=appDefaults.default_voice;
-    const saved=JSON.parse(localStorage.getItem('video-workshop-settings')||'{}');
+    const saved=storedSettings();
     if(!saved.rate&&[...$('rate').options].some(option=>option.value===appDefaults.default_rate))config.rate=appDefaults.default_rate;
   }catch(error){console.warn('Using built-in application defaults:',error.message);}
   settingsToForm();backendLabel();refreshPreviewSources();updateDisplayPreview();updateStoryHint();updateDurationHint();

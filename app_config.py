@@ -4,8 +4,8 @@ import os
 from pathlib import Path
 
 APP_ID = 'video-workshop'
-VERSION = '0.6.1'
-PROTOCOL_VERSION = 17
+VERSION = '0.6.2-dev1'
+PROTOCOL_VERSION = 18
 ROOT = Path(__file__).resolve().parent
 
 def load_config():
@@ -13,7 +13,7 @@ def load_config():
               'default_rate':'+50%','port':8780,'reference_available':False}
     path = Path(os.environ.get('VIDEO_WORKSHOP_CONFIG', str(ROOT/'app.local.json')))
     if path.is_file():
-        values = json.loads(path.read_text(encoding='utf-8'))
+        values = json.loads(path.read_text(encoding='utf-8-sig'))
         allowed = {'name','default_voice','default_rate','port'}
         if not isinstance(values,dict) or set(values)-allowed:
             raise ValueError('应用配置仅允许 name、default_voice、default_rate、port；凭据请在会话内配置。')

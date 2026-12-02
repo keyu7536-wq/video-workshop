@@ -2,6 +2,7 @@
 from pathlib import Path
 import hashlib
 import json
+import uuid
 import zipfile
 import paper_video as pv
 from studio_research import contract
@@ -183,6 +184,18 @@ def final_review(job,request,plan,sources,ai,schema,round_number=1):
     return result,frames
 
 
+def _wav_has_audio(path,ffmpeg):
+    """Successful container decoding alone also accepts a WAV with zero frames."""
+    from make_video import run
+    if not path.is_file():return False
+    try:
+        pcm=run([ffmpeg,'-v','error','-i',str(path),'-map','0:a:0',
+                 '-ac','1','-f','s16le','pipe:1'])
+    except (OSError,RuntimeError):
+        return False
+    return bool(pcm) and len(pcm)%2==0
+
+
 def export_formats(job,formats):
     from make_video import ffmpeg_path,run
     output=job/'output';video=output/'video.mp4';ffmpeg=ffmpeg_path()
@@ -202,7 +215,19 @@ def export_formats(job,formats):
         elif fmt=='webm':run(common+['-c:v','libvpx-vp9','-b:v','0','-crf','33','-deadline','realtime','-cpu-used','6','-row-mt','1','-threads','4','-c:a','libopus',str(target)])
         elif fmt=='mp3':
             target=output/'narration.mp3';run(common+['-vn','-c:a','libmp3lame','-q:a','2',str(target)])
-        elif fmt=='wav':target=output/'narration.wav'
+        elif fmt=='wav':
+            target=output/'narration.wav'
+            # Keep the original lossless narration when available. A delivered
+            # MP4 is also a valid export source after intermediates are removed.
+            if not _wav_has_audio(target,ffmpeg):
+                temporary=target.with_name(f'.narration-{uuid.uuid4().hex}.part.wav')
+                try:
+                    run(common+['-vn','-c:a','pcm_s16le',str(temporary)])
+                    if not _wav_has_audio(temporary,ffmpeg):
+                        raise RuntimeError('WAV 导出未生成有效音频样本，请重试导出。')
+                    temporary.replace(target)
+                finally:
+                    temporary.unlink(missing_ok=True)
         else:continue
         # Decode every requested derivative, not just check a filename exists.
         run([ffmpeg,'-v','error','-i',str(target),'-f','null','-'])
@@ -212,10 +237,14 @@ def export_formats(job,formats):
         # Portable handoff includes actual referenced assets, source provenance and editable plan.
         with zipfile.ZipFile(target,'w',zipfile.ZIP_DEFLATED) as archive:
             config=pv.load_json(job/'project.json')
+            def relative_asset(value):
+                path=Path(value)
+                if not path.is_absolute():path=job/path
+                return path.resolve().relative_to(job.resolve()).as_posix()
             for block in config['blocks']:
-                for shot in block['shots']:shot['file']=str(Path(shot['file']).relative_to(job)).replace('\\','/')
+                for shot in block['shots']:shot['file']=relative_asset(shot['file'])
             if config.get('outro'):
-                config['outro']['file']=str(Path(config['outro']['file']).relative_to(job)).replace('\\','/')
+                config['outro']['file']=relative_asset(config['outro']['file'])
             archive.writestr('project.json',json.dumps(config,ensure_ascii=False,indent=2))
             archive.writestr('HOW_TO_RENDER.txt','Unzip in a folder, then use 视频工坊 make_video.py --project <folder>/project.json. Runtime dependencies and Edge TTS network access are required; this is not a standalone executable.')
             for folder in ('assets','analysis'):

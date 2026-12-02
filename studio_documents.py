@@ -10,6 +10,41 @@ from pathlib import Path
 import re
 
 
+def read_text_document(path, max_characters=2_000_000):
+    """Read bounded Unicode text; infer UTF-16/32 only from an explicit BOM."""
+    import codecs
+
+    if type(max_characters) is not int or max_characters < 0:
+        raise ValueError('max_characters must be a nonnegative integer')
+    # UTF-8/16/32 need at most four bytes per code point, plus a BOM.
+    byte_limit = max_characters * 4 + 4
+    with Path(path).open('rb') as stream:
+        data = stream.read(byte_limit + 1)
+    if len(data) > byte_limit:
+        raise ValueError('资料正文总量超过200万字符，请减少输入内容。')
+    encoding, payload = 'utf-8', data
+    for bom, candidate in ((codecs.BOM_UTF32_LE, 'utf-32-le'),
+                           (codecs.BOM_UTF32_BE, 'utf-32-be'),
+                           (codecs.BOM_UTF16_LE, 'utf-16-le'),
+                           (codecs.BOM_UTF16_BE, 'utf-16-be'),
+                           (codecs.BOM_UTF8, 'utf-8-sig')):
+        if data.startswith(bom):
+            encoding, payload = candidate, data[len(bom):]
+            break
+    message = '文本编码无法识别或内容损坏，请另存为 UTF-8（或带 BOM 的 UTF-16/UTF-32）后上传。'
+    try:
+        text = payload.decode('utf-8' if encoding == 'utf-8-sig' else encoding).replace('\r\n', '\n').replace('\r', '\n')
+    except UnicodeError as exc:
+        raise ValueError(message) from exc
+    if '\x00' in text:
+        raise ValueError(message)
+    if len(text) > max_characters:
+        raise ValueError('资料正文总量超过200万字符，请减少输入内容。')
+    if not text.strip():
+        raise ValueError('文本内容为空白，请提供有正文的文件。')
+    return text, encoding
+
+
 _CONTENTS = re.compile(r'^\s*(?:table of contents|contents|目\s*录)\s*$', re.I | re.M)
 _SECTION = re.compile(
     r'^\s*(?:\d{1,2}[.\s]+[A-Z][^\n]{2,100}|'

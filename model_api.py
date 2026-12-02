@@ -113,7 +113,7 @@ def request_json(config, prompt, images, schema):
         result = json.loads(text)
         if not isinstance(result, dict):
             raise ValueError('Expected JSON object')
-    except (KeyError, IndexError, TypeError, ValueError):
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError):
         raise RuntimeError('模型没有返回完整的 JSON 对象；请确认服务支持图片输入和 JSON 输出。') from None
     return result, {'model': data.get('model', config.model), 'usage': data.get('usage', {})}
 
@@ -130,15 +130,23 @@ def call_api(prompt, images, analysis, settings, schema, suffix=''):
 
 def test_connection(settings, key=None):
     from PIL import Image
+    import random
     import tempfile
     config = APIConfig.from_settings(settings)
     if key is not None:
         config = APIConfig(config.base_url, config.model, key, timeout=45)
     with tempfile.TemporaryDirectory(prefix='paper_video_api_check_') as folder:
         image = Path(folder) / 'color.png'
-        Image.new('RGB', (64, 64), (240, 20, 20)).save(image)
-        schema = {'type': 'object', 'properties': {'color': {'type': 'string'}}, 'required': ['color'], 'additionalProperties': False}
-        result, _ = request_json(config, '看附图，返回 JSON：{"color":"red"}。如果不是红色，请填实际英文颜色。', [image], schema)
-    if str(result.get('color', '')).lower() not in ('red', '红色', '红'):
+        palette = [('red', (240, 20, 20)), ('green', (20, 200, 20)),
+                   ('blue', (20, 20, 240)), ('yellow', (240, 240, 20)), ('purple', (160, 32, 240))]
+        left, right = random.sample(palette, 2)
+        picture = Image.new('RGB', (96, 64), left[1])
+        picture.paste(right[1], (48, 0, 96, 64)); picture.save(image)
+        colors = [name for name, _ in palette]
+        schema = {'type': 'object', 'properties': {name: {'type': 'string', 'enum': colors} for name in ('left_color', 'right_color')},
+                  'required': ['left_color', 'right_color'], 'additionalProperties': False}
+        result, _ = request_json(config, '观察附图左右两半的颜色，从 red、green、blue、yellow、purple 中选择最接近的词，返回 JSON，字段为 left_color 和 right_color。只能根据图片回答。', [image], schema)
+    actual = (str(result.get('left_color', '')).strip().lower(), str(result.get('right_color', '')).strip().lower())
+    if actual != (left[0], right[0]):
         raise RuntimeError('接口已响应，但图片理解测试未通过；请确认模型支持图片输入。')
     return 'API 已连接，图片输入与 JSON 输出测试通过（已发起一次模型调用）。'

@@ -116,8 +116,23 @@ def acquire_link(url, assets, index):
             return target
         data += response.read(5 * 1024**2 + 1-len(data))
         if len(data) > 5 * 1024**2: raise ValueError('文章网页过大，请粘贴正文。')
-        encoding = response.headers.get_content_charset() or 'utf-8'
-    parser = ArticleParser(); parser.feed(data.decode(encoding, errors='replace'))
+        encoding = response.headers.get_content_charset()
+    if data.startswith((b'\xff\xfe\x00\x00', b'\x00\x00\xfe\xff')):
+        encoding = 'utf-32'
+    elif data.startswith((b'\xff\xfe', b'\xfe\xff')):
+        encoding = 'utf-16'
+    elif data.startswith(b'\xef\xbb\xbf'):
+        encoding = 'utf-8-sig'
+    elif not encoding:
+        declared = re.search(br'<meta\b[^>]*\bcharset\s*=\s*[\"\']?\s*([A-Za-z0-9._-]+)', data[:4096], re.I)
+        encoding = declared.group(1).decode('ascii') if declared else 'utf-8'
+    try:
+        html = data.decode(encoding)
+    except (UnicodeError, LookupError) as exc:
+        raise ValueError('网页编码无法识别或正文损坏，请在浏览器中复制并粘贴正文。') from exc
+    if '\x00' in html:
+        raise ValueError('网页编码无法识别或正文损坏，请在浏览器中复制并粘贴正文。')
+    parser = ArticleParser(); parser.feed(html)
     text = '\n'.join(part for part in parser.parts if part.strip())
     if len(text) < 80: raise ValueError('网页未读到足够正文，可能需要登录；请把文章正文粘贴进来。')
     target = assets / f'link_{index}.txt'; target.write_text(text, encoding='utf-8'); return target
@@ -184,6 +199,7 @@ def collect(job, request):
         media_type = ('video' if suffix in ('.mp4', '.mov', '.mkv', '.avi', '.webm') else
                       'image' if suffix in ('.png', '.jpg', '.jpeg', '.webp') else None)
         digest = file_digest(path) if media_type else None
+        input_digest = digest
         if media_type and (media_type, digest) in media_hashes:
             merge_origin(media_hashes[(media_type, digest)], {'id':base,'name':name,**provenance})
             continue
@@ -194,6 +210,8 @@ def collect(job, request):
             remaining_characters = 2_000_000 - sum(len(s.get('text', '')) for s in sources)
             if remaining_pages <= 0:
                 raise ValueError('所有文档合计最多400页，请减少输入文档。')
+            if remaining_characters <= 0:
+                raise ValueError('资料正文总量超过200万字符，请减少输入内容。')
             pages, page_images = inspect_document(path, folder,
                 max_previews=min(24, max(0, 65-len(images))),
                 max_pages=remaining_pages, max_characters=remaining_characters)
@@ -219,18 +237,39 @@ def collect(job, request):
             sources.append(source); videos[base] = source
             images.extend((f'{base} · 视频拼图{i + 1}（秒数在图内）', image) for i, image in enumerate(sheets))
         elif suffix in ('.png', '.jpg', '.jpeg', '.webp'):
-            from PIL import Image
+            from PIL import Image, ImageOps
             with Image.open(path) as image: image.verify()
-            sources.append({'id': base, 'type': 'image', 'name': name, 'file': str(path), 'text': '', **provenance})
+            image_info = {}
+            with Image.open(path) as image:
+                orientation = image.getexif().get(274)
+                if orientation in range(2, 9):
+                    # Model previews, Pillow crops and FFmpeg must share pixel coordinates.
+                    # Keep the uploaded bytes and create a lossless, upright working image.
+                    target = path.with_name(path.stem + '_oriented.png')
+                    with ImageOps.exif_transpose(image) as upright:
+                        mode = 'RGBA' if 'A' in upright.getbands() or 'transparency' in upright.info else 'RGB'
+                        upright.convert(mode).save(target, format='PNG')
+                    image_info = {'original_file': str(path), 'original_sha256': input_digest,
+                        'orientation_applied': orientation}
+                    path = target
+                    digest = file_digest(path)
+            sources.append({'id': base, 'type': 'image', 'name': name, 'file': str(path), 'text': '',
+                **image_info, **provenance})
             images.append((base, path))
         elif suffix in ('.txt', '.md'):
-            text = path.read_text(encoding='utf-8-sig')
-            sources.append({'id': base, 'type': 'text', 'name': name, 'text': text, **provenance})
+            from studio_documents import read_text_document
+            remaining_characters = 2_000_000 - sum(len(s.get('text', '')) for s in sources)
+            try:
+                text, encoding = read_text_document(path, max_characters=remaining_characters)
+            except ValueError as exc:
+                raise ValueError(f'附件“{name}”读取失败：{exc}') from exc
+            sources.append({'id': base, 'type': 'text', 'name': name, 'text': text,
+                'encoding': encoding, **provenance})
         else:
             raise ValueError(f'暂不支持 {suffix} 文件，请使用 PDF、TXT、图片或视频。')
         if media_type:
             sources[-1]['content_sha256'] = digest
-            media_hashes[(media_type, digest)] = sources[-1]
+            media_hashes[(media_type, input_digest)] = sources[-1]
     if not sources: raise ValueError('请添加文案、文章或至少一份资料。')
     if sum(len(s.get('text', '')) for s in sources) > 2_000_000: raise ValueError('资料正文总量超过200万字符。')
     if len(images) > 65: raise ValueError('资料图片过多，请减少论文页数或视频数量。')
