@@ -16,7 +16,7 @@ async function requireDisplayServer(){
   const health=await api('/api/health');
   const recovery='请先复制保留未保存的文稿，关闭旧后台，通过本目录的启动脚本重启后台，再刷新页面。';
   if(health?.app!=='video-workshop')throw Error('当前连接的不是视频工坊后台。'+recovery);
-  if(!Number.isInteger(health.version)||health.version<19)throw Error('视频工坊界面与后台版本不一致。'+recovery);
+  if(!Number.isInteger(health.version)||health.version<20)throw Error('视频工坊界面与后台版本不一致。'+recovery);
 }
 function displayToForm(s){$('format').value=s.format||'portrait';$('customWidth').value=s.width||1920;$('customHeight').value=s.height||1080;$('layoutStyle').value=s.layout_style||'editorial';$('mediaFit').value=s.media_fit||'contain';$('showSources').checked=s.show_sources??true;$('showDisclosure').checked=s.show_disclosure??true;$('minimalText').checked=s.minimal_text??false;updateDisplayPreview();}
 function imageHeadingGeometry(w,h){const unit=Math.min(w,h),top=Math.floor(h*.025),size=Math.floor(unit*.040),outline=Math.max(2,Math.round(unit*.004)),bottom=top+Math.ceil(size*1.35)+2*outline+Math.max(6,Math.ceil(unit*.015));return {top,size,bottom:bottom+bottom%2};}

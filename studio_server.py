@@ -39,7 +39,7 @@ def validate_settings(data):
     from studio_story import normalize_framework
     normalize_framework(data.get('story_framework'))
     if data.get('content_type','auto') not in ('auto','paper','general'):raise ValueError('不支持此内容类型')
-    if data.get('voice','zh-CN-YunyangNeural') not in ('zh-CN-YunyangNeural','zh-CN-YunxiNeural','zh-CN-YunjianNeural','zh-TW-YunJheNeural','zh-CN-YunxiaNeural','zh-CN-XiaoxiaoNeural','qwen:Uncle_Fu','qwen:Dylan','qwen:Serena','qwen:Vivian'):raise ValueError('不支持此音色')
+    if data.get('voice','zh-CN-YunyangNeural') not in ('zh-CN-YunyangNeural','zh-CN-YunxiNeural','zh-CN-YunjianNeural','zh-TW-YunJheNeural','zh-CN-YunxiaNeural','zh-CN-XiaoxiaoNeural','zh-CN-XiaoyiNeural','qwen:Uncle_Fu','qwen:Dylan','qwen:Serena','qwen:Vivian'):raise ValueError('不支持此音色')
     if data.get('rate','auto') not in ('auto','-10%','-5%','+0%','+10%','+25%','+50%'):raise ValueError('不支持此语速设置')
     if 'adaptive_base_rate' in data:
         from studio_voice import normalize_base_rate

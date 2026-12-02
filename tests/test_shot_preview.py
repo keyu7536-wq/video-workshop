@@ -228,14 +228,17 @@ class ShotPreviewTests(unittest.TestCase):
         self.assertTrue(self.page.locator('#speechRate').is_visible())
         self.assertEqual(self.page.locator('#speechRate').input_value(),'+25%')
         self.page.locator('#seconds').select_option('120');self.page.locator('#seconds').select_option('auto')
-        self.page.locator('#voice').select_option('zh-CN-XiaoxiaoNeural')
+        self.page.locator('#voice').select_option('zh-CN-XiaoyiNeural')
         self.page.locator('#article').fill('这是一篇提供给程序生成讲解的文章。')
         with self.page.expect_response(lambda response:response.url.endswith('/api/create')) as response:
             self.page.locator('#createButton').click()
         self.assertEqual(response.value.status,200,response.value.text())
         request=pv.load_json(self.root/'jobs'/response.value.json()['job_id']/'request.json')
         self.assertEqual((request['duration_mode'],request['seconds']),('adaptive',120))
-        self.assertEqual((request['voice'],request['rate']),('zh-CN-XiaoxiaoNeural','+25%'))
+        self.assertEqual((request['voice'],request['rate']),('zh-CN-XiaoyiNeural','+25%'))
+        self.page.evaluate('(id)=>loadJob(id)', response.value.json()['job_id'])
+        self.assertEqual(self.page.locator('#voice').input_value(),'zh-CN-XiaoyiNeural')
+        self.assertEqual(self.page.locator('#speechRate').input_value(),'+25%')
         self.assertEqual(self.errors,[])
 
     def test_legacy_target_and_zero_rate_restore_and_rate_controls_send_real_speech(self):
