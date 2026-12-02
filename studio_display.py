@@ -1,6 +1,21 @@
 """Shared generation settings; legacy projects keep their original layout."""
+import math
+
 PRESETS = {'portrait': (1080,1920), 'landscape': (1920,1080), 'square': (1080,1080), 'reference': (720,1280)}
 DISPLAY_KEYS = ('format','width','height','layout_style','media_fit','show_sources','show_disclosure','minimal_text')
+
+def image_heading_geometry(width,height):
+    """One compact heading row outside an ordinary still image's source pixels.
+
+    The browser's imageHeadingGeometry mirrors these integer metrics and has a
+    cross-runtime regression; no content-dependent guessed blank areas are used.
+    """
+    unit=min(width,height)
+    top=int(height*.025);size=int(unit*.040)
+    outline=max(2,round(unit*.004))
+    bottom=top+math.ceil(size*1.35)+2*outline+max(6,math.ceil(unit*.015))
+    bottom+=bottom%2  # YUV420 padding otherwise rounds an odd origin down.
+    return {'top':top,'size':size,'bottom':bottom}
 
 def dimensions(data):
     kind=data.get('format','portrait')

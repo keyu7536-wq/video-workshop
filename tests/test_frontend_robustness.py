@@ -140,7 +140,7 @@ class FrontendRobustnessTests(unittest.TestCase):
         self.page.locator('[data-narration="0"]').fill(draft)
         before=(self.root/'jobs/alpha/analysis/studio_plan.json').read_bytes()
         self.page.route('**/api/health',lambda route:route.fulfill(json={
-            'app':'video-workshop','version':17,'release':'0.6.0'}))
+            'app':'video-workshop','version':server.PROTOCOL_VERSION-1,'release':'previous'}))
         mutations=[]
         self.page.on('request',lambda request:mutations.append(request.url) if request.method=='POST' else None)
         with patch.object(self.http.manager,'start') as start:
@@ -162,7 +162,7 @@ class FrontendRobustnessTests(unittest.TestCase):
 
     def test_old_protocol_blocks_create_without_losing_source_text(self):
         self.page.route('**/api/health',lambda route:route.fulfill(json={
-            'app':'video-workshop','version':17,'release':'0.6.0'}))
+            'app':'video-workshop','version':server.PROTOCOL_VERSION-1,'release':'previous'}))
         article='旧后台不能创建新任务，必须保留这段输入资料。'
         self.page.locator('#article').fill(article)
         mutations=[]
@@ -183,12 +183,12 @@ class FrontendRobustnessTests(unittest.TestCase):
         mutations=[]
         self.page.on('request',lambda request:mutations.append(request.url) if request.method=='POST' else None)
         with patch.object(self.http.manager,'start') as start:
-            for health in ({'app':'another-local-service','version':18},None,{},
-                           {'version':18},{'app':'video-workshop'},
+            for health in ({'app':'another-local-service','version':server.PROTOCOL_VERSION},None,{},
+                           {'version':server.PROTOCOL_VERSION},{'app':'video-workshop'},
                            {'app':'video-workshop','version':None},
-                           {'app':'video-workshop','version':'18'},
+                           {'app':'video-workshop','version':str(server.PROTOCOL_VERSION)},
                            {'app':'video-workshop','version':True},
-                           {'app':'video-workshop','version':18.5}):
+                           {'app':'video-workshop','version':server.PROTOCOL_VERSION+.5}):
                 with self.subTest(health=health):
                     self.page.unroute('**/api/health')
                     self.page.route('**/api/health',lambda route:route.fulfill(
@@ -205,7 +205,7 @@ class FrontendRobustnessTests(unittest.TestCase):
 
     def test_current_protocol_allows_save_render_and_create(self):
         health=self.page.request.get(self.base+'/api/health').json()
-        self.assertEqual(health['app'],'video-workshop');self.assertEqual(health['version'],18)
+        self.assertEqual(health['app'],'video-workshop');self.assertEqual(health['version'],server.PROTOCOL_VERSION)
         self.open_job('alpha')
         draft='与新版后台兼容的人工修改文稿。'
         self.page.locator('[data-narration="0"]').fill(draft)

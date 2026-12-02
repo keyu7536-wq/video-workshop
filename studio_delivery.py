@@ -1,5 +1,6 @@
 """Final-render review and portable delivery formats."""
 from pathlib import Path
+from contextlib import contextmanager
 import hashlib
 import json
 import uuid
@@ -196,66 +197,108 @@ def _wav_has_audio(path,ffmpeg):
     return bool(pcm) and len(pcm)%2==0
 
 
+@contextmanager
+def _pending_export(target):
+    """Commit one verified delivery; a retry must not destroy its predecessor."""
+    temporary=target.with_name(f'.{target.stem}-{uuid.uuid4().hex}.part{target.suffix}')
+    try:
+        yield temporary
+        if not temporary.is_file() or not temporary.stat().st_size:
+            raise RuntimeError('导出未生成有效文件，请重试。')
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _export_sources(job):
+    from studio_revision import file_hash
+    video=job/'output/video.mp4';subtitle=job/'output/subtitles.srt'
+    return {'source_video_sha256':file_hash(video) if video.is_file() and video.stat().st_size else None,
+        'source_subtitles_sha256':file_hash(subtitle) if subtitle.is_file() else None}
+
+
+def exports_current(job,manifest):
+    """An old derivative can remain on disk without becoming a current download."""
+    if (not isinstance(manifest,dict) or manifest.get('version')!=1
+            or not isinstance(manifest.get('files'),list)
+            or any(not isinstance(item,dict) or not isinstance(item.get('name'),str)
+                   or not isinstance(item.get('path'),str) for item in manifest['files'])):
+        return False
+    try:
+        return all(key in manifest and manifest[key]==value for key,value in _export_sources(job).items())
+    except (OSError,ValueError):return False
+
+
 def export_formats(job,formats):
     from make_video import ffmpeg_path,run
     output=job/'output';video=output/'video.mp4';ffmpeg=ffmpeg_path()
     formats=list(dict.fromkeys(formats))
     if any(f not in ('mp4','mov','webm','mp3','wav','vtt','bundle') for f in formats):raise ValueError('未知的导出格式')
-    files=[{'name':'MP4 成片','path':'output/video.mp4'}]
+    source_version=_export_sources(job)
+    # An editable project bundle can be handed off before its first render.
+    if not source_version['source_video_sha256'] and any(fmt!='bundle' for fmt in formats):
+        raise ValueError('成片不存在或为空，请先生成视频。')
+    files=[{'name':'MP4 成片','path':'output/video.mp4'}] if source_version['source_video_sha256'] else []
     subtitle=output/'subtitles.srt'
     if subtitle.is_file():
         text=subtitle.read_text(encoding='utf-8')
         import re
-        (output/'subtitles.vtt').write_text('WEBVTT\n\n'+re.sub(r'(\d{2}:\d{2}:\d{2}),(\d{3})',r'\1.\2',text),encoding='utf-8')
+        with _pending_export(output/'subtitles.vtt') as temporary:
+            temporary.write_text('WEBVTT\n\n'+re.sub(r'(\d{2}:\d{2}:\d{2}),(\d{3})',r'\1.\2',text),encoding='utf-8')
         files.extend([{'name':'SRT 字幕','path':'output/subtitles.srt'},{'name':'VTT 字幕','path':'output/subtitles.vtt'}])
     for fmt in formats:
         target=output/f'video.{fmt}'
         common=[ffmpeg,'-v','error','-y','-i',str(video)]
-        if fmt=='mov':run(common+['-c','copy','-movflags','+faststart',str(target)])
-        elif fmt=='webm':run(common+['-c:v','libvpx-vp9','-b:v','0','-crf','33','-deadline','realtime','-cpu-used','6','-row-mt','1','-threads','4','-c:a','libopus',str(target)])
-        elif fmt=='mp3':
-            target=output/'narration.mp3';run(common+['-vn','-c:a','libmp3lame','-q:a','2',str(target)])
+        if fmt in ('mov','webm','mp3'):
+            options={'mov':['-c','copy','-movflags','+faststart'],
+                'webm':['-c:v','libvpx-vp9','-b:v','0','-crf','33','-deadline','realtime','-cpu-used','6','-row-mt','1','-threads','4','-c:a','libopus'],
+                'mp3':['-vn','-c:a','libmp3lame','-q:a','2']}[fmt]
+            if fmt=='mp3':target=output/'narration.mp3'
+            with _pending_export(target) as temporary:
+                run(common+options+[str(temporary)])
+                run([ffmpeg,'-v','error','-i',str(temporary),'-f','null','-'])
         elif fmt=='wav':
             target=output/'narration.wav'
             # Keep the original lossless narration when available. A delivered
             # MP4 is also a valid export source after intermediates are removed.
             if not _wav_has_audio(target,ffmpeg):
-                temporary=target.with_name(f'.narration-{uuid.uuid4().hex}.part.wav')
-                try:
+                with _pending_export(target) as temporary:
                     run(common+['-vn','-c:a','pcm_s16le',str(temporary)])
                     if not _wav_has_audio(temporary,ffmpeg):
                         raise RuntimeError('WAV 导出未生成有效音频样本，请重试导出。')
-                    temporary.replace(target)
-                finally:
-                    temporary.unlink(missing_ok=True)
         else:continue
-        # Decode every requested derivative, not just check a filename exists.
-        run([ffmpeg,'-v','error','-i',str(target),'-f','null','-'])
         files.append({'name':fmt.upper()+' 导出','path':str(target.relative_to(job)).replace('\\','/')})
     if 'bundle' in formats:
         target=output/'project_bundle.zip'
         # Portable handoff includes actual referenced assets, source provenance and editable plan.
-        with zipfile.ZipFile(target,'w',zipfile.ZIP_DEFLATED) as archive:
-            config=pv.load_json(job/'project.json')
-            def relative_asset(value):
-                path=Path(value)
-                if not path.is_absolute():path=job/path
-                return path.resolve().relative_to(job.resolve()).as_posix()
-            for block in config['blocks']:
-                for shot in block['shots']:shot['file']=relative_asset(shot['file'])
-            if config.get('outro'):
-                config['outro']['file']=relative_asset(config['outro']['file'])
-            archive.writestr('project.json',json.dumps(config,ensure_ascii=False,indent=2))
-            archive.writestr('HOW_TO_RENDER.txt','Unzip in a folder, then use 视频工坊 make_video.py --project <folder>/project.json. Runtime dependencies and Edge TTS network access are required; this is not a standalone executable.')
-            for folder in ('assets','analysis'):
-                for path in (job/folder).rglob('*'):
-                    if path.is_file() and path.suffix.lower() not in ('.log',):archive.write(path,str(path.relative_to(job)))
-            for name in ('narration.txt','evidence.json','research.md','research.json','publishing.json','review.json'):
-                if (job/name).is_file():archive.write(job/name,name)
-            for item in files:
-                path=job/item['path']
-                if path.is_file():archive.write(path,item['path'])
-            for path in output.glob('*review*.json'):archive.write(path,str(path.relative_to(job)))
+        with _pending_export(target) as temporary:
+            with zipfile.ZipFile(temporary,'w',zipfile.ZIP_DEFLATED) as archive:
+                config=pv.load_json(job/'project.json')
+                def relative_asset(value):
+                    path=Path(value)
+                    if not path.is_absolute():path=job/path
+                    relative=path.resolve().relative_to(job.resolve()).as_posix()
+                    if not path.is_file():raise ValueError(f'项目素材不存在，无法导出完整项目：{relative}')
+                    return relative
+                for block in config['blocks']:
+                    for shot in block['shots']:shot['file']=relative_asset(shot['file'])
+                if config.get('outro'):
+                    config['outro']['file']=relative_asset(config['outro']['file'])
+                archive.writestr('project.json',json.dumps(config,ensure_ascii=False,indent=2))
+                archive.writestr('HOW_TO_RENDER.txt','Unzip in a folder, then use 视频工坊 make_video.py --project <folder>/project.json. Runtime dependencies and Edge TTS network access are required; this is not a standalone executable.')
+                for folder in ('assets','analysis'):
+                    for path in (job/folder).rglob('*'):
+                        if path.is_file() and path.suffix.lower() not in ('.log',):archive.write(path,str(path.relative_to(job)))
+                for name in ('narration.txt','evidence.json','research.md','research.json','publishing.json','review.json'):
+                    if (job/name).is_file():archive.write(job/name,name)
+                for item in files:
+                    path=job/item['path']
+                    if path.is_file():archive.write(path,item['path'])
+                for path in output.glob('*review*.json'):archive.write(path,str(path.relative_to(job)))
+            with zipfile.ZipFile(temporary) as archive:
+                if archive.testzip() is not None:raise RuntimeError('项目 ZIP 校验失败，已保留原导出。')
         files.append({'name':'项目与素材 ZIP','path':'output/project_bundle.zip'})
-    pv.save_json(output/'exports.json',{'files':files})
+    if _export_sources(job)!=source_version:
+        raise RuntimeError('导出期间成片或字幕已改变，请按当前版本重新导出。')
+    pv.save_json(output/'exports.json',{'version':1,**source_version,'files':files})
     return files

@@ -113,5 +113,18 @@
   <label id="cardTextLabel">讲解卡片文字<textarea id="shotCardText" maxlength="180" rows="4"></textarea></label>
   <button type="submit" class="primary">保存镜头</button>
 </form></dialog>
-<script src="/display.js"></script><script src="/preview.js"></script><script src="/director.js"></script><script src="/storyline.js"></script><script src="/motion.js"></script><script src="/video-crop.js"></script><script src="/app.js"></script>
+<dialog id="startupFailure" aria-labelledby="startupFailureTitle"><h2 id="startupFailureTitle">界面没有加载完整</h2><p>请重新加载。已保存的任务和浏览器草稿仍保留。</p><p class="small muted">如果仍无法打开，请确认视频工坊后台正在运行。</p><button id="startupReload" type="button" class="primary">重新加载</button></dialog>
+<script>
+(() => {
+  const failure=document.getElementById('startupFailure');
+  failure.addEventListener('cancel',event=>event.preventDefault());
+  document.getElementById('startupReload').onclick=()=>location.reload();
+  window.addEventListener('error',event=>{
+    if(!(event.target instanceof HTMLScriptElement)||!event.target.src)return;
+    for(const button of document.querySelectorAll('button:not(#startupReload)'))button.disabled=true;
+    if(!failure.open)failure.showModal();
+  },true);
+})();
+</script>
+<script src="/display.js"></script><script src="/preview.js"></script><script src="/director.js"></script><script src="/storyline.js"></script><script src="/motion.js"></script><script src="/video-crop.js"></script><script src="/drafts.js"></script><script src="/app.js"></script>
 </body></html>

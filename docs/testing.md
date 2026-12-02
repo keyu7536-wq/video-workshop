@@ -30,6 +30,18 @@ Linux 上可用 `python -m playwright install --with-deps chromium` 安装浏览
 
 对应回归在 `test_backend_robustness.py`、`test_frontend_robustness.py`、`test_startup_robustness.py`、`test_intake_robustness.py` 和 `test_render_robustness.py`。浏览器故障测试使用可控 worker；真实模型与联网配音需另跑完整流程，不能混报。
 
+新增故障回归均位于 `tests/`：
+
+| 文件 | 检查范围 |
+| --- | --- |
+| `test_editor_recovery.py` | 保存失败后刷新恢复、多窗口草稿、保存期间继续编辑、脚本加载失败与重载、附件重选提示与密钥不落盘 |
+| `test_api_boundaries.py` | 异常字段与请求体、无效输入不写入、版本冲突阻止旧窗口覆盖或制作、并发脚本请求 |
+| `test_cancel_recovery.py` | 取消失败、超时与自然退出的状态，实际进程树退出后可重新运行 |
+| `test_export_recovery.py` | 编码、解码和打包失败保留旧导出，成片或字幕变化使旧导出失效 |
+| `test_overlay_safety.py` | 标题不侵入原图，横竖方真实编码保留边缘，预览与渲染几何一致 |
+
+手工复核时，在两个窗口打开同一任务，分别修改并保存，确认旧窗口遇到冲突仍保留本地文字；刷新后确认草稿可恢复，附件提示重新选择。导出失败后检查旧文件仍完整、状态未误报成功；重新制作后旧导出应标为过期。取消期间分别模拟停止失败与进程自然结束，确认界面没有把仍运行或已正常完成的任务误标为已取消。
+
 开启自动修正后，格式、分镜、时序和成片修订共用最多三次候选生成额度。网络、授权或缺少材料等外部故障保留具体错误和恢复入口；自动修正不代表所有错误都会自行消失。
 
 ## 持续集成

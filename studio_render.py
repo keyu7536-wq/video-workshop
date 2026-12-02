@@ -76,7 +76,17 @@ def card(path, title, text, source='', size=(1400, 900)):
     image.save(path)
 
 
-def media_geometry(width,height,config,protect_content=False):
+def image_heading_text(shot,config,index):
+    """Return only the heading actually drawn outside a plain static image."""
+    if (config.get('layout_style')!='immersive' or not config.get('show_headings',True)
+            or shot.get('kind')!='image' or shot.get('protect_content')
+            or any(shot.get(key) for key in ('diagram','motion','visual_beats'))):
+        return ''
+    title=' '.join(str(config.get('title','')).split()) if index==0 else ''
+    return title or ' '.join(topic_label(shot.get('chapter','')).split())
+
+
+def media_geometry(width,height,config,protect_content=False,image_heading=False):
     if config.get('layout_style')=='immersive' and protect_content:
         # Paper axes, titles and legends must not sit under narration overlays.
         # Narration clauses can wrap to two lines. Reserve their actual style
@@ -86,6 +96,10 @@ def media_geometry(width,height,config,protect_content=False):
         safe_bottom=height-box['voice_bottom']-math.ceil(2*box['voice_size']*1.35)-2*outline-int(height*.02)
         top=int(height*.06)
         return (int(width*.025),top,int(width*.95),max(2,safe_bottom-top))
+    if config.get('layout_style')=='immersive' and image_heading:
+        from studio_display import image_heading_geometry
+        top=image_heading_geometry(width,height)['bottom']
+        return (0,top,width,height-top)
     return layout(width,height,config.get('layout_style','editorial'))['media']
 
 
@@ -103,6 +117,7 @@ def write_subtitles(output, work, font, title, shots, phrases, total, width, hei
     style('Brand', box['brand_size'], '&H00FFFFFF', top=box['brand'])
     style('Chapter', box['chapter_size'], '&H00BDE554', top=box['chapter'])
     style('IntroChapter', box['chapter_size'], '&H00BDE554', align=9, top=box['brand'])
+    style('ImageChapter', box['chapter_size'], '&H00BDE554', top=box['brand'])
     style('Label', int(box['small'] * 1.15), '&H00FFFFFF', align=8, top=box['label'])
     style('Source', max(16, int(box['small'] * .85)), '&H00C6B7AB', align=8, top=box['source'])
     style('Voice', box['voice_size'], '&H00FFFFFF', align=2, bottom=box['voice_bottom'])
@@ -121,15 +136,23 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     events = []
     def add(start, end, name, text):
         events.append(f'Dialogue: 0,{ts_ass(start)},{ts_ass(end)},{name},,0,0,0,,{clean_ass(text)}')
-    if not immersive:add(0, total, 'Brand', title)
+    show_headings=config.get('show_headings',True)
+    if not immersive and show_headings:add(0, total, 'Brand', title)
     if config.get('show_disclosure',True):add(0, total, 'Foot', 'AI 辅助制作 · 原始素材与来源已随项目保存')
     for index,shot in enumerate(shots):
         protected=immersive and shot.get('protect_content',False)
-        if immersive and index==0 and not protected:add(shot['start'],min(shot['end'],shot['start']+8),'Brand',title)
+        heading=image_heading_text(shot,{**config,'title':title},index)
+        if heading:
+            is_title=index==0 and bool(title.strip())
+            add(shot['start'],min(shot['end'],shot['start']+8) if is_title else shot['end'],
+                'Brand' if is_title else 'ImageChapter',heading)
+        elif immersive and index==0 and not protected and show_headings:
+            add(shot['start'],min(shot['end'],shot['start']+8),'Brand',title)
         chapter=shot.get('chapter', '')
         # Existing saved plans may contain editorial prompts as chapter prefixes.
         chapter=topic_label(chapter)
-        if not protected and not shot.get('diagram') and not shot.get('motion'):add(shot['start'], shot['end'], 'IntroChapter' if immersive and index==0 else 'Chapter', chapter)
+        if show_headings and not heading and not protected and not shot.get('diagram') and not shot.get('motion'):
+            add(shot['start'], shot['end'], 'IntroChapter' if immersive and index==0 else 'Chapter', chapter)
         if not immersive:add(shot['start'], shot['end'], 'Label', shot.get('label', ''))
         if config.get('show_sources',True):add(shot['start'], shot['end'], 'Source', shot.get('source', '')[:70])
     for start, end, text in phrases:
@@ -161,7 +184,8 @@ def render_shot(index, shot, root, work, ffmpeg, fps, width, height, config=None
     seconds = shot['render_duration']
     frames = round(seconds * fps)
     config=config or {}
-    x, y, media_width, media_height = media_geometry(width,height,config,shot.get('protect_content',False))
+    x, y, media_width, media_height = media_geometry(width,height,config,shot.get('protect_content',False),
+        image_heading=bool(image_heading_text(shot,config,index)))
     if shot.get('diagram') or shot.get('motion') or shot.get('visual_beats'):x,y,media_width,media_height=0,0,width,height
     media_width-=media_width%2;media_height-=media_height%2
     cover=config.get('media_fit')=='cover' and not shot.get('protect_content',False) and not shot.get('diagram') and not shot.get('motion')

@@ -105,9 +105,9 @@ function renderJobs(){
 async function refreshJobs() { try { const result=await api('/api/jobs');listedJobs=result.jobs;renderJobs(); } catch(error){toast(error.message);} }
 $('jobSearch')?.addEventListener('input',renderJobs);
 $('refreshJobs').onclick=refreshJobs;
-$('newProject').onclick=()=>{if(state.active)return toast('请等待当前制作完成，或先停止任务。');++jobLoadToken;state.job=null;state.dirty=false;restoreInputs();$('contentType').value='auto';$('storyFramework').value='auto';updateStoryHint();$('voice').value=appDefaults.default_voice;const saved=storedSettings();config.rate=saved.rate||appDefaults.default_rate;config.adaptive_base_rate=saved.adaptive_base_rate||'+40%';settingsToForm();displayToForm({layout_style:'immersive',show_sources:false,show_disclosure:false,minimal_text:true});renderUploads();$('projectName').textContent='新的视频';$('taskStatus').hidden=true;$('researchPanel').innerHTML='';$('reviewBanner').innerHTML='';$('storyboard').innerHTML='';$('finalReviewPanel').innerHTML='';$('downloadLinks').innerHTML='';$('videoPlayer').pause();$('videoPlayer').removeAttribute('src');$('videoPlayer').hidden=true;$('videoEmpty').hidden=false;setPlaybackAudioJob(null);renderMeasuredSegments(false);updateControls();tab('create');refreshJobs();};
+$('newProject').onclick=()=>{if(state.active)return toast('请等待当前制作完成，或先停止任务。');leavingDraftView();++jobLoadToken;state.job=null;state.dirty=false;restoreInputs();$('contentType').value='auto';$('storyFramework').value='auto';updateStoryHint();$('voice').value=appDefaults.default_voice;const saved=storedSettings();config.rate=saved.rate||appDefaults.default_rate;config.adaptive_base_rate=saved.adaptive_base_rate||'+40%';settingsToForm();displayToForm({layout_style:'immersive',show_sources:false,show_disclosure:false,minimal_text:true});renderUploads();$('projectName').textContent='新的视频';$('taskStatus').hidden=true;$('researchPanel').innerHTML='';$('reviewBanner').innerHTML='';$('storyboard').innerHTML='';$('finalReviewPanel').innerHTML='';$('downloadLinks').innerHTML='';$('videoPlayer').pause();$('videoPlayer').removeAttribute('src');$('videoPlayer').hidden=true;$('videoEmpty').hidden=false;setPlaybackAudioJob(null);renderMeasuredSegments(false);newDraftView();updateControls();tab('create');refreshJobs();};
 
-function updateControls() { const editable=Boolean(state.job?.plan),blocked=currentPlanBlocked(),recovery=blocked?null:state.job?.recovery;$('retryJob').hidden=!recovery;$('retryJob').disabled=state.active;$('retryJob').textContent=recovery?.label||'继续制作';$('retryReview').hidden=recovery?.action!=='review';$('retryReview').disabled=state.active;$('regenerateDisplay').hidden=!editable;$('regenerateDisplay').disabled=state.active||blocked;$('createButton').disabled=state.active||state.creating;$('quickCreate').disabled=state.active||state.creating;$('savePlan').disabled=!editable||state.active||state.saving||state.rendering;$('renderButton').disabled=!editable||state.active||state.saving||state.rendering||blocked;$('renderButton').title=blocked?'请先修改下方指出的问题，或选择自动修正并生成。':'';$('replan').disabled=!editable||state.active;$('editInputs').hidden=!state.job;$('editInputs').disabled=state.active;$('exportButton').disabled=blocked||state.dirty||state.active||!(state.job?.can_export??['completed','review_needed'].includes(state.job?.status));if($('repairPlanButton'))$('repairPlanButton').disabled=state.active||repairBudgetExhausted(); }
+function updateControls() { const editable=Boolean(state.job?.plan),blocked=currentPlanBlocked(),recovery=blocked?null:state.job?.recovery;$('retryJob').hidden=!recovery;$('retryJob').disabled=state.active;$('retryJob').textContent=recovery?.label||'继续制作';$('retryReview').hidden=recovery?.action!=='review';$('retryReview').disabled=state.active;$('regenerateDisplay').hidden=!editable;$('regenerateDisplay').disabled=state.active||blocked;$('createButton').disabled=state.active||state.creating;$('quickCreate').disabled=state.active||state.creating;$('savePlan').disabled=!editable||state.active||state.saving||state.rendering;$('renderButton').disabled=!editable||state.active||state.saving||state.rendering||blocked;$('renderButton').title=blocked?'请先修改下方指出的问题，或选择自动修正并生成。':'';$('replan').disabled=!editable||state.active;$('editInputs').hidden=!state.job;$('editInputs').disabled=state.active;$('exportButton').disabled=blocked||state.dirty||state.active||!(state.job?.can_export??['completed','review_needed'].includes(state.job?.status));if($('repairPlanButton'))$('repairPlanButton').disabled=state.active||repairBudgetExhausted();persistCurrentDraft(); }
 $('quickCreate').onclick=()=>$('createButton').click();
 async function createVideo(){
   if(state.uploads.some(file=>file.loading))return toast('请等待附件上传完成。');
@@ -117,14 +117,16 @@ async function createVideo(){
     ...displaySettings(),voice:$('voice').value,auto_render:$('autoRender').checked,web_research:$('webResearch').checked,deep_read:$('deepRead').checked,final_review:$('finalReview').checked,auto_repair:$('autoRepair').checked,export_formats:['mp4','wav','vtt']};
   if(!body.uploads.length&&!body.reuse_files.length&&!body.links.length&&!body.article&&!body.script)return toast('请先粘贴文案、文章或添加资料。');
   if(state.mode==='script'&&!body.script)return toast('请填写你希望保留的文案。');
-  try{state.active=true;updateControls();const result=await api('/api/create',{method:'POST',body:JSON.stringify(body)});state.job={id:result.job_id};state.reuseFiles=[];renderUploads();$('taskStatus').hidden=false;toast('任务已开始，AI 正在读取资料。');await poll();}catch(error){state.active=false;updateControls();toast(error.message);}
+  const submittedDraft=submittedInputDraft();
+  try{state.active=true;updateControls();const result=await api('/api/create',{method:'POST',body:JSON.stringify(body)});finishInputDraft(submittedDraft);state.job={id:result.job_id};editorDraftURL(result.job_id);state.reuseFiles=[];renderUploads();$('taskStatus').hidden=false;toast('任务已开始，AI 正在读取资料。');await poll();}catch(error){state.active=false;updateControls();toast(error.message);}
 }
 $('createButton').onclick=async()=>{if(state.creating||state.active)return;state.creating=true;updateControls();try{await createVideo();}finally{state.creating=false;updateControls();}};
 
 async function loadJob(id) {
-  if(state.dirty&&!confirm('当前文稿有未保存修改，是否放弃并打开另一个任务？'))return;
+  if(state.dirty&&!confirm('当前修改尚未提交，将保留为浏览器草稿。是否打开另一个任务？'))return;
+  persistCurrentDraft();
   const token=++jobLoadToken;
-  try{const job=await api('/api/job?id='+encodeURIComponent(id));if(token!==jobLoadToken)return;state.job=job;state.dirty=false;restoreInputs(state.job.request||{});$('contentType').value=state.job.request?.content_type||'auto';$('storyFramework').value=state.job.request?.story_framework||'auto';updateStoryHint();displayToForm(state.job.request||{});restoreSpeechSettings(state.job.request);const savedModel=state.job.request||{};if(savedModel.api_base&&savedModel.api_base!==config.api_base)config.key='';for(const key of ['backend','api_base','model'])if(savedModel[key])config[key]=savedModel[key];settingsToForm();backendLabel();refreshPreviewSources();$('projectName').textContent=state.job.plan?.title||state.job.legacy_plan?.title||'视频任务';renderEditor();renderOutput();updateControls();refreshJobs();tab(state.job.stage==='plan_review'||currentPlanBlocked()?'editor':['completed','review_needed'].includes(state.job.status)?'output':'editor');}catch(error){toast(error.message);}
+  try{const job=await api('/api/job?id='+encodeURIComponent(id));if(token!==jobLoadToken)return;draftPaused=true;state.job=job;state.dirty=false;restoreInputs(state.job.request||{});$('contentType').value=state.job.request?.content_type||'auto';$('storyFramework').value=state.job.request?.story_framework||'auto';updateStoryHint();displayToForm(state.job.request||{});restoreSpeechSettings(state.job.request);const savedModel=state.job.request||{};if(savedModel.api_base&&savedModel.api_base!==config.api_base)config.key='';for(const key of ['backend','api_base','model'])if(savedModel[key])config[key]=savedModel[key];settingsToForm();backendLabel();refreshPreviewSources();$('projectName').textContent=state.job.plan?.title||state.job.legacy_plan?.title||'视频任务';renderEditor();if(job.plan)beginEditorDraft(job);else{draftPaused=false;draftMemory=null;draftOtherRecords=[];renderDraftStatus();}renderEditor();editorDraftURL(job.id);renderOutput();updateControls();refreshJobs();tab(state.dirty||state.job.stage==='plan_review'||currentPlanBlocked()?'editor':['completed','review_needed'].includes(state.job.status)?'output':'editor');}catch(error){draftPaused=false;toast(error.message);}
 }
 function sourceURL(sourceId) { return `/api/source?job=${encodeURIComponent(state.job.id)}&id=${encodeURIComponent(sourceId)}`; }
 function reviewIssueHTML(issue){
@@ -189,15 +191,16 @@ async function savePlan() {
   if(!state.job?.plan)throw Error('请先生成文稿与分镜。');
   if(state.saving)throw Error('正在保存修改，请稍候。');
   const job=state.job,duration=durationSettings(),durationChanged=durationSettingsChanged(),wasDirty=state.dirty;
-  const payload=()=>JSON.stringify({job_id:job.id,plan:job.plan,brief:$('editorBrief').value,content_type:$('contentType').value,story_framework:$('storyFramework').value,...durationSettings()});
-  const body=payload();state.saving=true;updateControls();
+  const payload=()=>JSON.stringify({job_id:job.id,plan:job.plan,brief:$('editorBrief').value,content_type:$('contentType').value,story_framework:$('storyFramework').value,...durationSettings(),...(job.editor_revision?{if_revision:job.editor_revision}:{})});
+  const body=payload(),draftTicket=beginDraftSave(body);state.saving=true;updateControls();
   try{
   await requireDisplayServer();
   const saved=await api('/api/plan',{method:'POST',body});
   // This response belongs to the submitted job and version, even if the user
   // navigated away or continued typing while the request was in flight.
+  const changedWhileSaving=state.job===job&&body!==payload();
+  finishDraftSave(draftTicket,saved);
   if(state.job!==job)return false;
-  const changedWhileSaving=body!==payload();
   state.job.request={...(state.job.request||{}),brief:$('editorBrief').value,script:saved.script??state.job.request?.script??'',_brief_revision:saved.brief_revision,_duration_revision:saved.duration_revision,content_type:$('contentType').value,story_framework:$('storyFramework').value,...duration};
   $('brief').value=$('editorBrief').value;state.job.status='prepared';state.job.error=null;state.job.recovery=null;state.job.can_export=false;
   if(wasDirty||changedWhileSaving||durationChanged){state.job.stage=null;if(state.job.review)state.job.review.stale=true;}
@@ -213,7 +216,7 @@ $('renderButton').onclick=async()=>{
   try{
     validateDisplayForm();
     if(!await savePlan())return toast('当前任务或文稿已变化，请确认修改后再次生成。');
-    await api('/api/render',{method:'POST',body:JSON.stringify({job_id:job.id,...modelSettings(),content_type:$('contentType').value,story_framework:$('storyFramework').value,...durationSettings(),display:displaySettings(),final_review:$('finalReview').checked,auto_repair:$('autoRepair').checked,speech:speechSettings()})});
+    await api('/api/render',{method:'POST',body:JSON.stringify({job_id:job.id,...modelSettings(),content_type:$('contentType').value,story_framework:$('storyFramework').value,...durationSettings(),display:displaySettings(),final_review:$('finalReview').checked,auto_repair:$('autoRepair').checked,speech:speechSettings(),...(job.editor_revision?{if_revision:job.editor_revision}:{})})});
     state.active=true;
     if(state.job===job){job.status='processing';renderOutput();tab('output');}
     updateControls();$('taskStatus').hidden=false;poll();
@@ -238,7 +241,7 @@ $('replan').onclick=async()=>{
       content_type:$('contentType').value,story_framework:$('storyFramework').value,...durationSettings(),...speechSettings(),...displaySettings()};
     state.active=true;updateControls();await requireDisplayServer();
     const result=await api('/api/create',{method:'POST',body:JSON.stringify(body)});
-    state.job={id:result.job_id};state.dirty=false;clearUploads();state.reuseFiles=[];
+    state.job={id:result.job_id};editorDraftURL(result.job_id);state.dirty=false;clearUploads();state.reuseFiles=[];
     renderUploads();renderEditor();renderOutput();updateControls();
     $('projectName').textContent='改稿新任务';$('taskStatus').hidden=false;tab('editor');
     toast('已按当前文稿新建分镜任务，文稿逐字保留；原任务和成片不变。');
@@ -269,7 +272,8 @@ function renderOutput() {
   const prefix=`/files/${encodeURIComponent(job.id)}/`;
   renderResearch();renderFinalReview();$('exportButton').disabled=state.dirty||currentPlanBlocked()||state.active||!available;$('exportButton').textContent=job.recovery?.action==='export'?'重试导出所选格式':'导出所选格式';
   $('downloadLinks').innerHTML=(available?`<a href="${prefix}output/video.mp4" download>↓ 下载 MP4 成片</a><a href="${prefix}output/subtitles.srt" download>↓ 下载 SRT 字幕</a>`:'')+(job.plan||job.legacy_plan?`<a href="${prefix}narration.txt" download>↓ 下载中文讲解稿</a><a href="${prefix}evidence.json" download>↓ 查看资料依据与裁切记录</a>`:'<span class="muted">等待生成文件…</span>');
-  if(available&&job.exports?.files){$('downloadLinks').innerHTML=job.exports.files.map(file=>`<a href="${prefix}${escapeHTML(file.path)}" download>↓ ${escapeHTML(file.name)}</a>`).join('')+`<a href="${prefix}narration.txt" download>↓ 中文讲解稿</a><a href="${prefix}evidence.json" download>↓ 资料依据</a>`;}
+  if(available&&job.exports?.files&&!job.exports.stale){$('downloadLinks').innerHTML=job.exports.files.map(file=>`<a href="${prefix}${escapeHTML(file.path)}" download>↓ ${escapeHTML(file.name)}</a>`).join('')+`<a href="${prefix}narration.txt" download>↓ 中文讲解稿</a><a href="${prefix}evidence.json" download>↓ 资料依据</a>`;}
+  if(available&&job.exports?.stale)$('downloadLinks').insertAdjacentHTML('beforeend','<p class="small muted">其他格式需要重新导出，之前的文件仍保留。</p>');
   if(job.research)$('downloadLinks').innerHTML+=`<a href="${prefix}research.md" download>↓ 研究笔记与来源</a>`;
   $('publishTitle').value=job.publishing?.title||job.plan?.title||'';$('publishDescription').value=job.publishing?.description||job.plan?.summary||'';
 }
@@ -324,7 +328,7 @@ async function poll(){if(state.polling)return;state.polling=true;try{const wasAc
     if(wasActive&&!result.active){if(state.job?.id===result.job_id){await loadJob(result.job_id);if(state.job?.id===result.job_id)toast(state.job.status==='review_needed'&&state.job.stage==='plan_review'?'分镜待修改，具体问题已列在文稿与分镜中。':state.job.status==='completed'?'视频已生成。':state.job.status==='prepared'?'文稿与分镜已准备。':state.job.error||'任务已停止。');}await refreshJobs();}
   }previousActive=result.active;
 }catch(error){console.error(error);}finally{state.polling=false;}}
-$('cancelTask').onclick=async()=>{try{await api('/api/cancel',{method:'POST',body:'{}'});toast('已停止制作，资料和配音缓存保留。');}catch(error){toast(error.message);}};
+$('cancelTask').onclick=async()=>{try{const result=await api('/api/cancel',{method:'POST',body:'{}'});toast(result.active?'已请求停止，正在等待制作进程结束。':result.requested?'已停止制作，资料和配音缓存保留。':'当前没有正在制作的任务。');await poll();}catch(error){toast(error.message);}};
 
 
 function renderResearch(){
@@ -375,14 +379,17 @@ async function initialize(){
     if(!saved.rate&&[...$('rate').options].some(option=>option.value===appDefaults.default_rate))config.rate=appDefaults.default_rate;
   }catch(error){console.warn('Using built-in application defaults:',error.message);}
   settingsToForm();backendLabel();refreshPreviewSources();updateDisplayPreview();updateStoryHint();updateDurationHint();
-  await refreshJobs();const initialJob=new URLSearchParams(location.search).get('job');if(initialJob)await loadJob(initialJob);
+  await refreshJobs();const initialJob=new URLSearchParams(location.search).get('job');if(initialJob)await loadJob(initialJob);else restoreInputDraft();
   await poll();setInterval(poll,1600);
 }
+if(!document.getElementById('startupFailure')?.open){
 initializeShotPreviews();
 initializeDirectorEditor();
 initializeStorylineEditor();
 initializeMotionEditor();
 initializeVideoCropEditor();
+initializeDraftRecovery();
 $('speechRateHint').insertAdjacentHTML('afterend','<label id="adaptiveBaseWrap" hidden>自动节奏的基础速度<select id="adaptiveBaseRate"><option value="+25%">较舒缓 · +25%</option><option value="+40%" selected>流畅 · +40%</option><option value="+50%">快速 · +50%</option></select><span class="small muted">整段保持同一音色，仅在数字和术语处略微放慢。</span></label>');
 $('adaptiveBaseRate').onchange=()=>{config.adaptive_base_rate=$('adaptiveBaseRate').value;persistSettings();renderOutput();};
 initialize();
+}

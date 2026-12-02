@@ -31,6 +31,9 @@ ALLOWED={'.pdf','.txt','.md','.png','.jpg','.jpeg','.webp','.mp4','.mov','.mkv',
 
 
 def validate_settings(data):
+    if not isinstance(data,dict):raise ValueError('制作设置须为JSON对象。')
+    for key in ('format','layout_style','media_fit','content_type','voice','rate'):
+        if key in data and not isinstance(data[key],str):raise ValueError(f'设置 {key} 必须为文本。')
     from studio_duration import effective_duration_settings
     effective_duration_settings(data)
     from studio_story import normalize_framework
@@ -47,6 +50,70 @@ def validate_settings(data):
     if not isinstance(formats,list) or len(formats)>7 or any(f not in ('mp4','mov','webm','mp3','wav','vtt','bundle') for f in formats):raise ValueError('导出格式无效')
     for name in ('auto_render','web_research','deep_read','final_review','auto_repair'):
         if name in data and not isinstance(data[name],bool):raise ValueError('制作开关必须是布尔值')
+
+
+def validate_request_payload(data):
+    """Reject malformed browser inputs before acquiring locks or writing files."""
+    if not isinstance(data,dict):raise ValueError('请求需要JSON对象。')
+    text_fields={'brief':('创作要求',20000),'article':('文章正文',40000),'script':('文案',40000),
+                 'key':('API Key',None),'backend':('模型来源',None),'model':('模型名称',None),
+                 'api_base':('API 地址',None),'job_id':('任务编号',None),'from_job':('原任务编号',None)}
+    for key,(label,limit) in text_fields.items():
+        if key not in data:continue
+        value=data[key]
+        if not isinstance(value,str):raise ValueError(f'{label}必须为文本。')
+        if limit is not None and len(value)>limit:raise ValueError(f'{label}不能超过{limit}字。')
+        if '\0' in value:raise ValueError(f'{label}含有无效字符，请删除后重试。')
+        try:value.encode('utf-8')
+        except UnicodeError:raise ValueError(f'{label}含有无法编码的字符，请重新粘贴。') from None
+    if data.get('backend','codex') not in ('codex','api'):raise ValueError('未知的模型来源。')
+    for key,label in (('uploads','附件编号'),('links','资料链接')):
+        if key in data and (not isinstance(data[key],list)
+                or any(not isinstance(value,str) or not value.strip() for value in data[key])):
+            raise ValueError(f'{label}须为非空文本组成的数组。')
+    if any(not re.fullmatch(r'[a-f0-9]{32}\.[a-z0-9]+',value) for value in data.get('uploads',[])):
+        raise ValueError('附件编号无效。')
+    reused=data.get('reuse_files',[])
+    if not isinstance(reused,list) or any(type(index) is not int or index<0 for index in reused):
+        raise ValueError('复用附件编号无效。')
+    for key,label in (('display','画面设置'),('speech','配音设置')):
+        if key in data:
+            if not isinstance(data[key],dict):raise ValueError(f'{label}须为JSON对象。')
+            if key=='display':validate_display_payload(data[key])
+            else:validate_settings({name:data[key][name] for name in ('voice','rate','adaptive_base_rate') if name in data[key]})
+    if 'plan' in data and not isinstance(data['plan'],dict):raise ValueError('分镜须为JSON对象。')
+    if 'if_revision' in data and (not isinstance(data['if_revision'],str)
+            or not re.fullmatch(r'[a-f0-9]{64}',data['if_revision'])):
+        raise ValueError('编辑版本编号无效，请重新打开任务后重试。')
+
+
+def validate_display_payload(data):
+    from studio_display import DISPLAY_KEYS
+    if not isinstance(data,dict):raise ValueError('画面设置须为JSON对象。')
+    # A visual preview does not consume voice, model or other saved settings.
+    validate_settings({key:data[key] for key in DISPLAY_KEYS if key in data})
+
+
+class EditorConflictError(ValueError):
+    """The client is editing an older plan/settings snapshot."""
+
+
+def editor_revision(plan,request):
+    import hashlib
+    keys=('script','brief','content_type','story_framework','duration_mode','seconds',
+          '_brief_revision','_duration_revision')
+    # Hash the stored representation, not a validation copy with migrated defaults.
+    value={'plan':plan,'request':{key:request[key] for key in keys if key in request}}
+    return hashlib.sha256(json.dumps(value,ensure_ascii=False,sort_keys=True,
+                                    separators=(',',':')).encode('utf-8')).hexdigest()
+
+
+def check_editor_revision(job,data):
+    if 'if_revision' not in data:return
+    plan=pv.load_json(job/'analysis/studio_plan.json')
+    request=pv.load_json(job/'request.json') if (job/'request.json').is_file() else {}
+    if data['if_revision']!=editor_revision(plan,request):
+        raise EditorConflictError('另一窗口或后台已更新此任务，已保留当前草稿；请重新打开任务并比较后再保存或生成。')
 
 
 def story_settings(request,data):
@@ -93,6 +160,7 @@ def editorial_settings(request,data,previous_plan):
 
 class StudioHTTPServer(ThreadingHTTPServer):
     allow_reuse_address=False
+    request_queue_size=64
     def server_bind(self):
         if os.name=='nt' and hasattr(socket,'SO_EXCLUSIVEADDRUSE'):
             self.socket.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
@@ -100,7 +168,7 @@ class StudioHTTPServer(ThreadingHTTPServer):
 
 
 def job_path(identifier):
-    if not re.fullmatch(r'[A-Za-z0-9_-]+',identifier): raise ValueError('无效的任务编号。')
+    if not isinstance(identifier,str) or not re.fullmatch(r'[A-Za-z0-9_-]+',identifier): raise ValueError('无效的任务编号。')
     path=(ROOT/'jobs'/identifier).resolve()
     if not path.is_relative_to((ROOT/'jobs').resolve()) or not path.is_dir(): raise ValueError('找不到该任务。')
     return path
@@ -213,11 +281,24 @@ class Manager:
             state['last_exit_code']=returncode
             pv.save_json(job/'job.json',state)
     def cancel(self):
-        with self.lock: process=self.process
-        if process and process.poll() is None:
+        # Keep ownership through the signal result: a new run must never inherit
+        # a late cancellation flag from the preceding process.
+        with self.lock:
+            process=self.process
+            if not process or process.poll() is not None:return False
+            try:
+                if os.name=='nt':
+                    result=subprocess.run(['taskkill','/PID',str(process.pid),'/T','/F'],
+                        capture_output=True,timeout=10,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+                    if result.returncode:
+                        if process.poll() is not None:return False
+                        raise RuntimeError('停止请求未能执行，任务仍在运行，请稍后重试。')
+                else:process.terminate()
+            except (OSError,subprocess.TimeoutExpired) as exc:
+                if process.poll() is not None:return False
+                raise RuntimeError('停止请求未能完成，尚未确认制作进程退出，请稍后重试。') from exc
             self.cancelled=True
-            if os.name=='nt': subprocess.run(['taskkill','/PID',str(process.pid),'/T','/F'],capture_output=True,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-            else: process.terminate()
+            return True
     def snapshot(self):
         with self.lock:
             active=bool((self.process and self.process.poll() is None) or (self.worker and self.worker.is_alive()))
@@ -271,16 +352,20 @@ def snapshot(job):
     state=recover_interrupted_job(job); plan_path=job/'analysis/studio_plan.json'
     result={'id':job.name,'status':state['status'],'stage':state.get('stage'),'error':state.get('error'),'engine':state.get('engine','legacy')}
     if (job/'project.json').is_file():
+        from studio_render import image_heading_text
         project=pv.load_json(job/'project.json');result['preview_shots']=[]
-        for block in project.get('blocks',[]):
-            for shot in block.get('shots',[]):
-                target=(job/shot['file']).resolve()
-                if target.is_relative_to(job.resolve()):
-                    result['preview_shots'].append({k:shot[k] for k in ('kind','label','duration','in','protect_content') if k in shot}|{'path':target.relative_to(job.resolve()).as_posix()})
+        for index,shot in enumerate(shot for block in project.get('blocks',[]) for shot in block.get('shots',[])):
+            target=(job/shot['file']).resolve()
+            if target.is_relative_to(job.resolve()):
+                result['preview_shots'].append({k:shot[k] for k in ('kind','label','duration','in','protect_content') if k in shot}|
+                    {'path':target.relative_to(job.resolve()).as_posix(),'shot_index':index,
+                     'image_heading':image_heading_text(shot,{**project,'layout_style':'immersive'},index),
+                     'generated':any(shot.get(key) for key in ('diagram','motion','visual_beats'))})
     if plan_path.is_file(): result['plan']=pv.load_json(plan_path)
     elif (job/'analysis/plan.json').is_file(): result['legacy_plan']=pv.load_json(job/'analysis/plan.json')
     for filename,key in [('request.json','request'),('review.json','review'),('output/run_report.json','report'),('publishing.json','publishing'),('research.json','research'),('output/final_review.json','final_review'),('output/exports.json','exports'),('analysis/research/manifest.json','research_manifest'),('analysis/media_index.json','media_index')]:
         if (job/filename).is_file(): result[key]=pv.load_json(job/filename)
+    if 'plan' in result:result['editor_revision']=editor_revision(result['plan'],result.get('request',{}))
     sources=None
     if (job/'analysis/research/media_inventory.json').is_file():
         result['media_inventory']=pv.load_json(job/'analysis/research/media_inventory.json')
@@ -314,6 +399,11 @@ def snapshot(job):
     result['poster_url']=f'/files/{job.name}/output/poster.jpg?v={poster.stat().st_mtime_ns}' if poster.is_file() else None
     from studio_revision import export_version_current
     current_export=video.is_file() and export_version_current(job)
+    if 'exports' in result:
+        from studio_delivery import exports_current
+        manifest=result['exports'];stale=not exports_current(job,manifest)
+        result['exports']={**(manifest if isinstance(manifest,dict) else {}),'stale':stale,
+            'reason':'其他格式需要按当前成片和字幕重新导出，之前的文件仍保留。' if stale else ''}
     can_retry_export=(state['status'] in ('failed','cancelled') and state.get('failed_action')=='export' and current_export)
     recovery=None
     unavailable_review=(result.get('final_review',{}).get('status')=='unavailable' or state.get('failed_action')=='review')
@@ -379,7 +469,10 @@ class Handler(BaseHTTPRequestHandler):
         if 'application/json' not in self.headers.get('Content-Type',''): raise ValueError('请求需要JSON格式。')
         length=int(self.headers.get('Content-Length','0'))
         if not 0<length<=2*1024**2: raise ValueError('请求为空或内容过大。')
-        value=json.loads(self.rfile.read(length))
+        raw=self.rfile.read(length)
+        if len(raw)!=length:raise ValueError('请求传输中断，内容尚未完整收到，请重试。')
+        def reject_constant(_):raise ValueError('请求JSON含有无效数值。')
+        value=json.loads(raw,parse_constant=reject_constant)
         if not isinstance(value,dict): raise ValueError('请求需要JSON对象。')
         return value
     def local_request(self):
@@ -419,6 +512,7 @@ class Handler(BaseHTTPRequestHandler):
                 crop=json.loads(query.get('bbox',['null'])[0]);beats=json.loads(query.get('beats',['[]'])[0])
                 display=json.loads(query['display'][0]) if 'display' in query else pv.load_json(job/'request.json')
                 if not isinstance(display,dict):raise ValueError('画面设置无效。')
+                validate_display_payload(display)
                 target=visual_preview(job,source,crop,beats,int(query.get('index',['0'])[0]),display)
                 return self.json({'url':f'/files/{job.name}/'+target.relative_to(job).as_posix(),
                     'inspection':'静态构图预览；不含真实字幕或实测时间。'})
@@ -431,6 +525,7 @@ class Handler(BaseHTTPRequestHandler):
                 if source is None or source.get('type')!='video':raise ValueError('请选择当前任务的视频素材。')
                 display=json.loads(query['display'][0]) if 'display' in query else pv.load_json(job/'request.json')
                 if not isinstance(display,dict):raise ValueError('画面设置无效。')
+                validate_display_payload(display)
                 result=preview_video_crop(job,source,float(query.get('in',['0'])[0]),float(query.get('duration',['1'])[0]),
                     json.loads(query.get('bbox',['[]'])[0]),display,json.loads(query.get('subtitle_safe',['false'])[0]))
                 return self.json(result)
@@ -451,6 +546,7 @@ class Handler(BaseHTTPRequestHandler):
                 if spec is None:raise ValueError('请填写列区间。')
                 display=json.loads(query['display'][0]) if 'display' in query else pv.load_json(job/'request.json')
                 if not isinstance(display,dict):raise ValueError('画面设置无效。')
+                validate_display_payload(display)
                 validate_display(display);width,height=dimensions(display)
                 stat=source_path.stat()
                 identity=[source_id,str(source_path),stat.st_size,stat.st_mtime_ns,source.get('page'),spec,width,height,RENDER_VERSION]
@@ -496,6 +592,7 @@ class Handler(BaseHTTPRequestHandler):
             self.local_request(); path=urlparse(self.path).path
             if path=='/api/upload': return self.upload()
             data=self.body()
+            validate_request_payload(data)
             if path in ('/api/plan','/api/resume','/api/render','/api/review','/api/export','/api/replan'):
                 from studio_process import job_operation
                 # Check, save and start form one transaction. A rejected request
@@ -509,6 +606,7 @@ class Handler(BaseHTTPRequestHandler):
             if path=='/api/create':
                 from studio_duration import duration_settings
                 validate_settings(data)
+                model_settings({},data)
                 if data.get('backend','codex') not in ('codex','api'): raise ValueError('未知的模型来源。')
                 # Only accept attachment IDs generated by this server, never arbitrary file paths.
                 files=[]
@@ -528,6 +626,8 @@ class Handler(BaseHTTPRequestHandler):
                     target=(INBOX/identifier).resolve()
                     if not target.is_file() or not target.is_relative_to(INBOX.resolve()): raise ValueError('附件不存在，请重新添加。')
                     meta=pv.load_json(target.with_suffix(target.suffix+'.json'))
+                    if not isinstance(meta,dict) or not isinstance(meta.get('name'),str):
+                        raise ValueError('附件记录损坏，请重新上传该文件。')
                     files.append({'path':str(target),'name':meta['name']})
                 validate_settings(data)
                 from studio_display import DISPLAY_KEYS
@@ -543,6 +643,7 @@ class Handler(BaseHTTPRequestHandler):
                 job=engine.new_job(request); self.server.manager.start(job,'prepare',data.get('key','').strip()); return self.json({'job_id':job.name})
             if path=='/api/plan':
                 job=job_path(data['job_id']); self.ensure_idle(job)
+                check_editor_revision(job,data)
                 request=pv.load_json(job/'request.json') if (job/'request.json').is_file() else {}
                 request=story_settings(request,data)
                 sources=pv.load_json(job/'analysis/sources.json'); engine.validate(data['plan'],sources)
@@ -561,7 +662,8 @@ class Handler(BaseHTTPRequestHandler):
                 state=pv.load_json(job/'job.json'); state.update(status='prepared',stage=None,error=None)
                 state.pop('failed_action',None);pv.save_json(job/'job.json',state)
                 return self.json({'saved':True,'script':request.get('script',''),'brief_revision':request.get('_brief_revision'),
-                                  'duration_revision':request.get('_duration_revision')})
+                                  'duration_revision':request.get('_duration_revision'),
+                                  'editor_revision':editor_revision(data['plan'],request)})
             if path=='/api/resume':
                 job=job_path(data['job_id']);self.ensure_idle(job,require_plan=False)
                 state=pv.load_json(job/'job.json')
@@ -572,6 +674,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.manager.start(job,'resume',data.get('key','').strip());return self.json({'job_id':job.name})
             if path=='/api/render':
                 job=job_path(data['job_id']); self.ensure_idle(job)
+                check_editor_revision(job,data)
                 request=model_settings(story_settings(pv.load_json(job/'request.json'),data),data)
                 choices={key:data[key] for key in ('final_review','auto_repair') if key in data}
                 validate_settings(choices)
@@ -604,11 +707,15 @@ class Handler(BaseHTTPRequestHandler):
                 request['script']='\n\n'.join(block['narration'] for block in plan['blocks']); request['auto_render']=False
                 pv.save_json(job/'request.json',request)
                 self.server.manager.start(job,'prepare',data.get('key','').strip()); return self.json({'job_id':job.name})
-            if path=='/api/cancel': self.server.manager.cancel(); return self.json({'stopped':True})
+            if path=='/api/cancel':
+                requested=self.server.manager.cancel()
+                active=self.server.manager.snapshot()['active']
+                return self.json({'requested':requested,'active':active,'stopped':not active})
             if path=='/api/test-api':
                 from model_api import test_connection
                 return self.json({'message':test_connection(data,data.get('key','').strip())})
             raise ValueError('接口不存在。')
+        except EditorConflictError as exc:self.json({'error':str(exc)},409)
         except (ValueError,OSError,KeyError,RuntimeError) as exc: self.json({'error':str(exc)},400)
         finally:transaction.close()
     def ensure_idle(self,job,require_plan=True):
@@ -714,6 +821,9 @@ def main():
     if not args.no_browser: threading.Timer(.5,lambda:open_workbench(url)).start()
     try: server.serve_forever()
     except KeyboardInterrupt: pass
-    finally: server.manager.cancel(); server.server_close()
+    finally:
+        try:server.manager.cancel()
+        except RuntimeError as exc:console_print(str(exc))
+        finally:server.server_close()
 
 if __name__=='__main__':main()

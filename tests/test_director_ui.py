@@ -289,14 +289,15 @@ class DirectorUITests(unittest.TestCase):
         self.open_job(); self.open_shot(); self.two_beats()
         pending = []
         def delay_response(route):
-            pending.append((route, route.fetch()))
+            pending.append(route)
         self.page.route('**/api/visual-preview?*', delay_response)
         with self.page.expect_request('**/api/visual-preview?*'):
             self.page.locator('[data-beat-preview="1"]').click()
         self.page.locator('#shotSource').select_option('other')
         self.page.locator('#visualBeatsEnabled').check()
         self.assertEqual(len(pending), 1)
-        route, response = pending[0]
+        route = pending[0]
+        response = route.fetch()
         self.assertEqual(response.status, 200)
         with self.page.expect_response(lambda r: '/api/visual-preview?' in r.url) as delivered:
             route.fulfill(response=response)

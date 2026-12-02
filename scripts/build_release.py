@@ -75,6 +75,8 @@ REQUIRED = (
     'tests/test_visual_quality_coverage.py', 'tests/test_visual_quality_ui.py', 'tests/test_media_coverage_ui.py',
     'tests/test_backend_robustness.py', 'tests/test_frontend_robustness.py',
     'tests/test_startup_robustness.py', 'tests/test_intake_robustness.py', 'tests/test_render_robustness.py',
+    'studio/drafts.js', 'tests/test_editor_recovery.py', 'tests/test_api_boundaries.py',
+    'tests/test_overlay_safety.py', 'tests/test_cancel_recovery.py', 'tests/test_export_recovery.py',
 )
 OPTIONAL = (
     'pyproject.toml', 'NOTICE', 'NOTICE.md',
